@@ -159,9 +159,11 @@ The two-step login and re-authentication times are not settings but constants in
 | `PORT` | Port the API listens on | No | `4000` | default (repeated in `.env.example`) |
 | `TRUST_PROXY` | Which proxy's `X-Forwarded-For` to believe. Never `true` (see below). | No | `loopback` | default (repeated in `.env.example`) |
 | `APP_ORIGINS` | Comma-separated origins allowed to send state-changing requests | No | `http://localhost:5173` | default |
-| `NODE_ENV` | `development`, `test` or `production`. In this codebase it only picks the default log level. | No | `development` | default |
+| `NODE_ENV` | `development`, `test` or `production`. In this codebase it only picks the default log level, and the demo seed refuses `production`: a public demo copy runs with `development` and `LOG_LEVEL=info` ([decision 0043](decisions/0043-demo-logins-on-login-screen.md)). | No | `development` | default |
 | `LOG_LEVEL` | pino log level, such as `info` or `debug` | No | `debug`; `info` when `NODE_ENV=production` | default |
 | `DEMO_PASSWORD` | **A public demo copy only.** The one password the demo seed gave every demo login (the seed reads the same name). Set: the API serves `GET /api/v1/demo-logins` and the login screen lists the demo logins with this password, but only while the database is `his_dev` ([decision 0043](decisions/0043-demo-logins-on-login-screen.md)). Unset or empty, as on a hospital's server: no such route. 12 to 256 characters. | Yes, except on a demo copy, which shows it to everyone | unset | you |
+| `DEMO_SEED_ON_START` | **A public demo copy only.** `true` seeds an empty demo database once the API is listening: the base seed, the full demo seed, then the two-step logins get `PRESENTER_PASSWORD` (`src/demo-seed-on-start.js`). Needs `DEMO_PASSWORD`. Nothing is written unless the demo seed's guard passes (`NODE_ENV` not production, database `his_dev`, login `his_app`) and the demo is not there yet. The migrations are not run. | No | `false` | you |
+| `PRESENTER_PASSWORD` | **A public demo copy only.** The password the start-up seed gives the logins that need two-step login (`itadmin`, `vikas.chauhan`, `sudhir.gairola`), for the presenter. Must differ from `DEMO_PASSWORD`. Unset: a random one nobody sees. | Yes | unset | you |
 
 ### The patient feedback server (slice 35)
 

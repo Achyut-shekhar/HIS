@@ -81,6 +81,21 @@ const schema = z.object({
     .refine((v) => v === undefined || newPassword.safeParse(v).success, {
       message: `must have ${PASSWORD_MIN_LENGTH} to ${PASSWORD_MAX_LENGTH} characters, the rule for a new password`,
     }),
+  // A demo copy only: "true" seeds an empty demo copy once the API is listening (src/demo-seed-on-start.js). Needs
+  // DEMO_PASSWORD; the demo seed's own guard still decides (NODE_ENV not production, database his_dev, login his_app).
+  DEMO_SEED_ON_START: z
+    .enum(["true", "false", ""], { error: "must be true or false" })
+    .optional()
+    .transform((v) => v === "true"),
+  // A demo copy only: the password the start-up seed gives the logins that need two-step login (the IT administrators, the
+  // president), so the presenter can use them. Unset: a random one nobody sees. Never the public DEMO_PASSWORD.
+  PRESENTER_PASSWORD: z
+    .string()
+    .optional()
+    .transform((v) => (v === "" ? undefined : v))
+    .refine((v) => v === undefined || newPassword.safeParse(v).success, {
+      message: `must have ${PASSWORD_MIN_LENGTH} to ${PASSWORD_MAX_LENGTH} characters, the rule for a new password`,
+    }),
 
   DATABASE_URL: z.string().min(1),
   DB_POOL_MAX: z.coerce.number().int().positive().default(10),
@@ -148,6 +163,12 @@ export function loadConfig(env = process.env) {
   const data = parsed.data;
   if (data.JOB_HEARTBEAT_SEC * 3 > data.JOB_LEASE_SEC) {
     throw new Error("Invalid configuration: JOB_HEARTBEAT_SEC (the heartbeat must come at least three times inside JOB_LEASE_SEC). See backend/.env.example.");
+  }
+  if (data.DEMO_SEED_ON_START && data.DEMO_PASSWORD === undefined) {
+    throw new Error("Invalid configuration: DEMO_SEED_ON_START (needs DEMO_PASSWORD, the demo logins' one password). See backend/.env.example.");
+  }
+  if (data.PRESENTER_PASSWORD !== undefined && data.PRESENTER_PASSWORD === data.DEMO_PASSWORD) {
+    throw new Error("Invalid configuration: PRESENTER_PASSWORD (must differ from DEMO_PASSWORD, which the login screen shows). See backend/.env.example.");
   }
   return Object.freeze(data);
 }

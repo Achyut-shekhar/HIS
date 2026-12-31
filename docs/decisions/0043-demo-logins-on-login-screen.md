@@ -18,6 +18,24 @@ The user asked for every demo credential on the login screen, so that people sho
 4. **Only logins that sign in with the password alone.** The database is asked which candidates pass `userAccessProblem` (the login check), need no password change, hold at least one live role, hold no role that needs two-step login, and have not set up two-step login. The IT administrator `vikas.chauhan` and the president `sudhir.gairola` are left out: the first visitor would set up two-step login on their own phone and lock everyone else out. The panel says so. The four HR cases nobody has the password of are never candidates.
 5. **One answer for 30 seconds** (`DEMO_LOGINS_CACHE_MS`): the route needs no login, so a burst of requests costs at most one query each 30 seconds.
 6. **The Neon database is named `his_dev`**, so the unchanged demo seed guard accepts it. That name marks it as a demo copy: it must never hold a real patient.
+7. **The two-step logins never keep the public password.** The demo seed gives `vikas.chauhan` and `sudhir.gairola` the shared `DEMO_PASSWORD` like every other demo login. Leaving them off the list is not enough: their usernames are in the demo script, and the first visitor to try one would set up two-step login on their own phone and own the login (an IT administrator among them). A public copy therefore gives every login with a role needing two-step login, and `itadmin`, the presenter's own password (`PRESENTER_PASSWORD`), or a random one nobody sees. The start-up seed does this itself (`lockTwoStepLogins`). The Neon copy got it when it was loaded.
+8. **Seeding at start-up** (`backend/src/demo-seed-on-start.js`, `DEMO_SEED_ON_START=true`): once the server is listening, the API seeds an **empty** demo copy in the background. The steps are the base seed with `itadmin`, the full demo seed, then decision 7. Nothing is written unless every gate holds:
+   - the setting is on and `DEMO_PASSWORD` is set (config.js refuses the first without the second);
+   - the demo seed's own guard, asked first: `NODE_ENV` not production, the database `his_dev`, the login `his_app`;
+   - the demo's first login is missing;
+   - no other process holds the seeding lock (a session advisory lock).
+
+   A restart therefore costs one query, and a failure is logged without stopping the API. It does not run the migrations: they need the owner login, which the API never holds. Without `MIGRATION_DATABASE_URL`, the seed skips the cases whose past only the owner can write, and says which.
+9. **A demo server runs with `NODE_ENV=development` and `LOG_LEVEL=info`.** The guard refuses `NODE_ENV=production` and stays unchanged. In this codebase `NODE_ENV` only picks the default log level, so nothing else changes.
+
+## Loading the Neon copy (2026-12-31)
+
+The demo seed makes thousands of queries through the real services, and each round trip from here to Neon (us-east-1) takes about 0.35 s. Run directly, it would have taken hours. The copy was therefore built locally and moved in one piece:
+1. **On Neon,** as `neondb_owner`: the roles `his_owner` and `his_app` with logins, and `his_report`, `his_maint` and `his_patient` without (no reporting, worker or patient page is deployed). None has BYPASSRLS. Then the database `his_dev`, owned by `his_owner`, with CONNECT limited to the HIS roles and `TimeZone` UTC by default.
+2. **Locally,** a throwaway `his_test_e2e_p2_7` made by the Phase 2 harness (migrations, platform seed, full demo seed with `DEMO_PASSWORD`; its seed child answers only the guard's one question). Then decision 7 was applied, and the two MLC tables stopped forcing row security, because the owner cannot read them otherwise (by design).
+3. **`pg_dump` as `his_owner` and `pg_restore --no-owner` into Neon.** Then row security was forced again on `mlc_record` and `mlc_record_version`.
+
+**What Neon's copy lacks:** the bootstrap's restriction of advisory locks and large objects to the HIS roles (FC-P2) needs a true superuser, which Neon does not give. That is acceptable while `his_patient` has no login.
 
 ## Departures
 

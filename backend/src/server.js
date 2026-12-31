@@ -9,6 +9,7 @@ import { errorForLog } from "#platform/http/problem.js";
 import { modules } from "#modules/index.js";
 import { createApp } from "./app.js";
 import { createDemoLoginsModule } from "./demo-logins.js";
+import { seedDemoOnStart } from "./demo-seed-on-start.js";
 import { createLogger } from "./logger.js";
 
 let config;
@@ -42,7 +43,12 @@ auth.startListener().ready.then(() => logger.info("listening for session revocat
 // only while the database is his_dev). A hospital's server leaves DEMO_PASSWORD unset, and the route does not exist.
 const mounted = config.DEMO_PASSWORD ? [...modules, createDemoLoginsModule({ password: config.DEMO_PASSWORD })] : modules;
 const app = createApp({ config, prisma, logger, auth, modules: mounted });
-const server = app.listen(config.PORT, () => logger.info({ port: config.PORT }, "HIS API listening"));
+const server = app.listen(config.PORT, () => {
+  logger.info({ port: config.PORT }, "HIS API listening");
+  // A demo copy only (DEMO_SEED_ON_START=true): seeds an empty demo database in the background. A failure is logged and
+  // the API carries on; on a hospital's server the setting is unset and this returns at once.
+  seedDemoOnStart({ prisma, config, logger }).catch((err) => logger.error({ err: errorForLog(err) }, "demo seed on start failed; the API carries on"));
+});
 server.requestTimeout = 60_000; // no request may hold a socket longer than this
 server.headersTimeout = 20_000;
 server.on("error", (err) => {
