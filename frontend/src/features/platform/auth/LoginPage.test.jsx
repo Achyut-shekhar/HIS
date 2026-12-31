@@ -49,6 +49,65 @@ describe("LoginPage", () => {
     expect(screen.getByLabelText("Username")).toHaveProperty("value", "clerk1");
   });
 
+  it("on a hospital's own server (GET /demo-logins is a 404) shows no demo logins", async () => {
+    const api = mockApi({ "GET /auth/me": LOGGED_OUT }); // every unlisted route answers 404
+    renderApp({ path: "/login" });
+    await screen.findByLabelText("Username");
+    // Asked once or twice: finding no session clears every query (AuthProvider), and the screen asks again.
+    await waitFor(() => expect(api.to("GET", "/demo-logins").length).toBeGreaterThan(0));
+    expect(screen.queryByText("Demo logins")).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Use / })).toBeNull();
+  });
+
+  it("on a demo copy lists the demo logins and the password; Use fills the form, which logs in as that login", async () => {
+    const api = mockApi({
+      "GET /auth/me": [LOGGED_OUT, me([], { displayName: "Kavita Rawat" })],
+      "GET /demo-logins": json(200, {
+        password: "demo pass phrase",
+        logins: [
+          { username: "kavita.rawat", name: "Kavita Rawat", roles: ["Front office (registration)"] },
+          { username: "rohit.bisht", name: "Rohit Bisht", roles: ["Cashier"] },
+        ],
+      }),
+      "POST /auth/login": new Response(null, { status: 204 }),
+    });
+    const { user, router } = renderApp({ path: "/login" });
+
+    expect(await screen.findByText("Demo logins")).toBeTruthy();
+    expect(screen.getByText("demo pass phrase")).toBeTruthy();
+    expect(screen.getByText("Front office (registration)")).toBeTruthy();
+    expect(screen.getByText("Cashier")).toBeTruthy();
+
+    await user.click(screen.getByRole("button", { name: "Use kavita.rawat" }));
+    expect(screen.getByLabelText("Username")).toHaveProperty("value", "kavita.rawat");
+    expect(screen.getByLabelText("Password")).toHaveProperty("value", "demo pass phrase");
+    expect(api.to("POST", "/auth/login")).toHaveLength(0); // filling is not logging in
+
+    await user.click(screen.getByRole("button", { name: "Log in" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/"));
+    expect(api.to("POST", "/auth/login")[0].body).toEqual({ username: "kavita.rawat", password: "demo pass phrase" });
+  });
+
+  it("finds a demo login by name, username or role", async () => {
+    mockApi({
+      "GET /auth/me": LOGGED_OUT,
+      "GET /demo-logins": json(200, {
+        password: "demo pass phrase",
+        logins: [
+          { username: "kavita.rawat", name: "Kavita Rawat", roles: ["Front office (registration)"] },
+          { username: "rohit.bisht", name: "Rohit Bisht", roles: ["Cashier"] },
+        ],
+      }),
+    });
+    const { user } = renderApp({ path: "/login" });
+    await user.type(await screen.findByLabelText("Find a login"), "cash");
+    expect(screen.getByRole("button", { name: "Use rohit.bisht" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Use kavita.rawat" })).toBeNull();
+    await user.clear(screen.getByLabelText("Find a login"));
+    await user.type(screen.getByLabelText("Find a login"), "nobody");
+    expect(screen.getByText("No demo login matches.")).toBeTruthy();
+  });
+
   it("checks the form before sending anything", async () => {
     const api = mockApi({ "GET /auth/me": LOGGED_OUT });
     const { user } = renderApp({ path: "/login" });

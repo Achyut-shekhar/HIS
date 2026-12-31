@@ -8,6 +8,7 @@ import { createAuth } from "#platform/auth/index.js";
 import { errorForLog } from "#platform/http/problem.js";
 import { modules } from "#modules/index.js";
 import { createApp } from "./app.js";
+import { createDemoLoginsModule } from "./demo-logins.js";
 import { createLogger } from "./logger.js";
 
 let config;
@@ -37,7 +38,10 @@ try {
 const auth = createAuth({ config, prisma, logger });
 auth.startListener().ready.then(() => logger.info("listening for session revocations"));
 
-const app = createApp({ config, prisma, logger, auth, modules });
+// A demo copy only: with DEMO_PASSWORD set, GET /api/v1/demo-logins lists the demo logins for the login screen (it answers
+// only while the database is his_dev). A hospital's server leaves DEMO_PASSWORD unset, and the route does not exist.
+const mounted = config.DEMO_PASSWORD ? [...modules, createDemoLoginsModule({ password: config.DEMO_PASSWORD })] : modules;
+const app = createApp({ config, prisma, logger, auth, modules: mounted });
 const server = app.listen(config.PORT, () => logger.info({ port: config.PORT }, "HIS API listening"));
 server.requestTimeout = 60_000; // no request may hold a socket longer than this
 server.headersTimeout = 20_000;

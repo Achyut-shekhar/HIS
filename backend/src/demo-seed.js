@@ -211,6 +211,17 @@ export async function runDemoSeed({ prisma, env, resetPasswords = false, now = (
 }
 
 /**
+ * The logins the summary prints, from runDemoSeed's result: { users, moreLogins }. `users` are the first demo logins;
+ * `moreLogins` the staff later slices added (the extra doctors, emergency, medical records, the wards), through IT's real
+ * services, without the HR cases nobody has the password of. The login screen's demo list (demo-logins.js) is checked
+ * against these in demo-seed.test.js.
+ */
+export function printedDemoLogins({ users = [], extraStaff = null, emergencyStaff = null, recordsStaff = null, opdCoordinatorStaff = null, inpatientStaff = null, wardCareStaff = null, pharmacyStaff = null, handoverStaff = null, otStaff = null, icuStaff = null, storesStaff = null, workforceStaff = null, lifecycleStaff = null, facilitiesStaff = null, complianceStaff = null, misStaff = null }) {
+  const moreLogins = [extraStaff, emergencyStaff, recordsStaff, opdCoordinatorStaff, inpatientStaff, wardCareStaff, pharmacyStaff, handoverStaff, otStaff, icuStaff, storesStaff, workforceStaff, lifecycleStaff, facilitiesStaff, complianceStaff, misStaff].flatMap((r) => r?.logins ?? []);
+  return { users, moreLogins };
+}
+
+/**
  * What the script prints about a run, as lines. A random password appears
  * once, here; a shared one (DEMO_PASSWORD) never does: the report does not hold it.
  */
@@ -224,8 +235,7 @@ export function demoSeedSummary({ database, users, registrations = [], clinicalG
     return `  ${u.username.padEnd(18)} ${u.role.padEnd(18)} ${what}`;
   };
   const lines = [`Demo data is in ${database}.`, "", "Demo logins (each role granted hospital-wide):", ...users.map(loginLine)];
-  // The staff later slices added (the extra doctors, emergency, medical records, the wards), through IT's real services.
-  const moreLogins = [extraStaff, emergencyStaff, recordsStaff, opdCoordinatorStaff, inpatientStaff, wardCareStaff, pharmacyStaff, handoverStaff, otStaff, icuStaff, storesStaff, workforceStaff, lifecycleStaff, facilitiesStaff, complianceStaff, misStaff].flatMap((r) => r?.logins ?? []);
+  const { moreLogins } = printedDemoLogins({ users, extraStaff, emergencyStaff, recordsStaff, opdCoordinatorStaff, inpatientStaff, wardCareStaff, pharmacyStaff, handoverStaff, otStaff, icuStaff, storesStaff, workforceStaff, lifecycleStaff, facilitiesStaff, complianceStaff, misStaff });
   if (moreLogins.length > 0) {
     lines.push("", "More demo logins (the emergency head of department holds the emergency unit only, surendra.panwar heads Medicine; each ward nurse, two wards):", ...moreLogins.map(loginLine));
   }

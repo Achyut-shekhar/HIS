@@ -24,6 +24,8 @@ Your login belongs to you. Do not share your password, your phone's codes or you
 
 The Home screen opens with "Welcome," and your name, and a list of "Your tasks". If you were trying to reach a particular screen, that screen opens instead.
 
+**On a demonstration copy only:** under the box there is a list titled "Demo logins", marked **Demonstration copy**. It shows the one password every demo login uses, and a table of logins with each one's role. Type in **Find a login** to search by name, username or role. Select **Use** next to a login to fill in the username and password, then select **Log in**. The IT administrator and president logins are not listed, because they need two-step login on a phone. The hospital's own system never shows this list.
+
 <!-- screenshot: the login screen with Username, Password and Log in -->
 
 ## Your first login: setting your own password

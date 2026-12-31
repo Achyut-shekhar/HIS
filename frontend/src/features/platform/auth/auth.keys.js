@@ -7,6 +7,11 @@ export const authKeys = Object.freeze({
   me: Object.freeze(["auth", "me"]),
   /** GET /auth/mfa: { enrolled, required, recoveryCodesLeft }. */
   mfa: Object.freeze(["auth", "mfa"]),
+  /**
+   * GET /demo-logins on a demo copy only: { password, logins }. That password is the demo's, shown on the login screen on
+   * purpose (decision 0043); it is still forgotten as soon as the login screen is gone (gcTime 0).
+   */
+  demoLogins: Object.freeze(["auth", "demo-logins"]),
 });
 
 export const authMutationKeys = Object.freeze({

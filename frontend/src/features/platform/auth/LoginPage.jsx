@@ -5,6 +5,7 @@ import { loginRequest } from "@his/shared/contracts/auth";
 import { describeError, sessionEndedMessage } from "../../../shared/errors.js";
 import { Wordmark } from "../../../shared/Wordmark.jsx";
 import { AuthShell } from "./AuthShell.jsx";
+import { DemoLoginsPanel } from "./DemoLoginsPanel.jsx";
 import { useAuth, useLogin } from "./AuthProvider.jsx";
 
 export function LoginPage() {
@@ -39,6 +40,13 @@ export function LoginPage() {
     }
     setFieldErrors({});
     login.mutate(parsed.data, { onError: () => setValues((v) => ({ ...v, password: "" })) });
+  }
+
+  // A demo copy's "Use" (DemoLoginsPanel): the form is filled and the last error goes; the visitor still presses Log in.
+  function pick({ username, password }) {
+    login.reset();
+    setFieldErrors({});
+    setValues({ username, password });
   }
 
   const error = login.error ? describeError(login.error) : null;
@@ -90,6 +98,7 @@ export function LoginPage() {
           </Button>
         </Stack>
       </form>
+      <DemoLoginsPanel onPick={pick} />
     </AuthShell>
   );
 }

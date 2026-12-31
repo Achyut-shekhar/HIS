@@ -116,7 +116,9 @@ the run creates or resets one password of your choosing instead, set the environ
 PowerShell with `$env:DEMO_PASSWORD`, removed afterwards), and never in `backend/.env`. It must have 12 to 256
 characters, or the script stops before touching the database. The script then prints
 "set from DEMO_PASSWORD" for those logins; it never prints the value. Logins the run keeps
-keep their passwords, so add `-- --reset-passwords` to change existing ones.
+keep their passwords, so add `-- --reset-passwords` to change existing ones. On a public demo
+copy only, set the same `DEMO_PASSWORD` in the API's environment as well: the login screen then lists
+the demo logins with that password (decision 0043; only while the database is `his_dev`).
 
 A second run keeps existing logins and their passwords and adds no patients and no billing
 data; `--reset-passwords` gives new ones and ends those logins' sessions. The script refuses

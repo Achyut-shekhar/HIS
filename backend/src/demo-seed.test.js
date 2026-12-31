@@ -41,7 +41,8 @@ import { staffTraining } from "./modules/hr/features/training/training.service.j
 import { IMPORT_SCOPE, importPunches, search as searchAttendance } from "./modules/hr/features/workforce/attendance.service.js";
 import { getRoster, publishRoster } from "./modules/hr/features/workforce/roster.service.js";
 import { belowReorderList } from "./modules/pharmacy/features/store-setup/reorder.service.js";
-import { demoSeedSummary, runDemoSeed } from "./demo-seed.js";
+import { demoSeedSummary, printedDemoLogins, runDemoSeed } from "./demo-seed.js";
+import { DEMO_LOGIN_CANDIDATES } from "./demo-logins.js";
 
 // The seed runs on a private copy of the test template, never on the worker's shared copy: other files on that worker
 // leave patients, visits and stock there, and the demo seed skips a part whose rows already exist (demo patients are
@@ -541,6 +542,10 @@ describe("runDemoSeed, run twice", () => {
     ).rejects.toBeInstanceOf(Rollback);
 
     expect(first.database).toBe("his_dev");
+    // The login screen's demo list (demo-logins.js, decision 0043) is built from the seed's lists, not from a run: it must name
+    // exactly the logins the seed prints, in the printed order, each once.
+    const printed = printedDemoLogins(first);
+    expect(DEMO_LOGIN_CANDIDATES).toEqual([...new Set([...printed.users, ...printed.moreLogins].map((l) => l.username))]);
     expect(first.billing.stages).toEqual({ catalogue: "created", prices: "created", pendingPrices: "created", pendingService: "created", opdServices: "created", opdPrices: "created", orderServices: "created", orderPrices: "created" });
     expect(first.billingExtras.stages).toEqual({
       extraCatalogue: "created",

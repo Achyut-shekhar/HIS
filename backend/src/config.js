@@ -1,6 +1,7 @@
 // Configuration from the environment, validated once at start-up. A missing or
 // malformed secret stops the process instead of failing on the first request.
 import { createPrivateKey, createSecretKey } from "node:crypto";
+import { newPassword, PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH } from "@his/shared/contracts/auth";
 import { isPacsTemplate } from "@his/shared/radiology-rules";
 import { z } from "zod";
 
@@ -70,6 +71,16 @@ const schema = z.object({
       { message: "must be an http(s) address without a login, query or fragment" },
     ),
   LOG_LEVEL: z.string().optional(),
+  // A demo copy only (decision 0043): the one password the demo seed gave every demo login (the seed's own DEMO_PASSWORD).
+  // Set: server.js mounts GET /api/v1/demo-logins, which shows it and the demo logins on the login screen, and only while the
+  // database is his_dev (src/demo-logins.js). Unset or empty, as on a hospital's server: no such route. Same rule as the seed's.
+  DEMO_PASSWORD: z
+    .string()
+    .optional()
+    .transform((v) => (v === "" ? undefined : v))
+    .refine((v) => v === undefined || newPassword.safeParse(v).success, {
+      message: `must have ${PASSWORD_MIN_LENGTH} to ${PASSWORD_MAX_LENGTH} characters, the rule for a new password`,
+    }),
 
   DATABASE_URL: z.string().min(1),
   DB_POOL_MAX: z.coerce.number().int().positive().default(10),

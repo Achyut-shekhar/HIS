@@ -32,7 +32,7 @@ export function createHrModule({ approvals } = {}) {
 }
 
 export { seedDemoRegistrations } from "./seed/demo-registrations.js";
-export { seedDemoExtraStaff } from "./seed/demo-staff-extras.js";
+export { DEMO_EXTRA_STAFF, seedDemoExtraStaff } from "./seed/demo-staff-extras.js";
 export { DEMO_EMERGENCY_STAFF, seedDemoEmergencyStaff } from "./seed/demo-emergency-staff.js";
 export { DEMO_RECORDS_STAFF, seedDemoRecordsStaff } from "./seed/demo-records-staff.js";
 export { DEMO_OPD_COORDINATOR_STAFF, seedDemoOpdCoordinatorStaff } from "./seed/demo-opd-coordinator-staff.js";

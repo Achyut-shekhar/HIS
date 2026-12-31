@@ -161,6 +161,7 @@ The two-step login and re-authentication times are not settings but constants in
 | `APP_ORIGINS` | Comma-separated origins allowed to send state-changing requests | No | `http://localhost:5173` | default |
 | `NODE_ENV` | `development`, `test` or `production`. In this codebase it only picks the default log level. | No | `development` | default |
 | `LOG_LEVEL` | pino log level, such as `info` or `debug` | No | `debug`; `info` when `NODE_ENV=production` | default |
+| `DEMO_PASSWORD` | **A public demo copy only.** The one password the demo seed gave every demo login (the seed reads the same name). Set: the API serves `GET /api/v1/demo-logins` and the login screen lists the demo logins with this password, but only while the database is `his_dev` ([decision 0043](decisions/0043-demo-logins-on-login-screen.md)). Unset or empty, as on a hospital's server: no such route. 12 to 256 characters. | Yes, except on a demo copy, which shows it to everyone | unset | you |
 
 ### The patient feedback server (slice 35)
 
