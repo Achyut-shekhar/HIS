@@ -1,0 +1,243 @@
+// Slice 29 (docs/decisions/0033-pharmacy-stores.md), part 3: indents (E6), issues and transfers (E7), stock counts, adjustments and expired stock (E8).
+// Quantities are UNITS (tablets, ampoules, pieces), as in stock_ledger and stock_balance. Stock moves only through the ledger (new reasons ISSUE, TRANSFER_OUT,
+// TRANSFER_IN, ADJUSTMENT), each movement checked against its document by stock_ledger_guard (HIS17). The other rules of these tables are HIS38 (migration
+// 20261225122000_stores_stock_guards).
+
+// A unit's request to the main store (number IND/2026-27/000001). Status SUBMITTED, PARTLY_ISSUED, CLOSED, CANCELLED.
+model PharmacyIndent {
+  id           String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  number       String   @unique @db.VarChar(30)
+  unitId       String   @map("unit_id") @db.Uuid
+  unit         Unit     @relation(fields: [unitId], references: [id])
+  status       String   @default("SUBMITTED") @db.VarChar(13)
+  note         String?  @db.VarChar(300)
+  cancelReason String?  @map("cancel_reason") @db.VarChar(200)
+  version      Int      @default(0)
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById  String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt    DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById  String?  @map("updated_by_id") @db.Uuid
+
+  lines  PharmacyIndentLine[]
+  issues PharmacyIssue[]
+
+  @@index([unitId, status])
+  @@index([status, createdAt])
+  @@index([createdAt])
+  @@map("pharmacy_indent")
+}
+
+// One line of an indent. units90 is the unit's use of the item in the 90 hospital days before the indent was raised (the highlight is computed from it and the request).
+// issued rises only with the issues of this line; close_reason is set once, by the store keeper, when the rest of the line will not be issued.
+model PharmacyIndentLine {
+  id          String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  indentId    String         @map("indent_id") @db.Uuid
+  indent      PharmacyIndent @relation(fields: [indentId], references: [id])
+  itemId      String         @map("item_id") @db.Uuid
+  item        DrugItem       @relation(fields: [itemId], references: [id])
+  requested   Int
+  issued      Int            @default(0)
+  closeReason String?        @map("close_reason") @db.VarChar(15)
+  closeNote   String?        @map("close_note") @db.VarChar(200)
+  units90     Int            @map("units90")
+  createdAt   DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String         @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime       @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?        @map("updated_by_id") @db.Uuid
+
+  issueRows PharmacyIssueRow[]
+
+  @@unique([indentId, itemId])
+  @@index([itemId])
+  @@map("pharmacy_indent_line")
+}
+
+// One issue from the main store against an indent (number ISS/2026-27/000001). To a consuming unit it is ISSUED, then ACKNOWLEDGED by the unit; to a unit that holds a store
+// (to_store_id) it is IN_TRANSIT (the stock sits in the TRANSIT store), then RECEIVED by that store.
+model PharmacyIssue {
+  id           String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  number       String         @unique @db.VarChar(30)
+  indentId     String         @map("indent_id") @db.Uuid
+  indent       PharmacyIndent @relation(fields: [indentId], references: [id])
+  toUnitId     String         @map("to_unit_id") @db.Uuid
+  toUnit       Unit           @relation(fields: [toUnitId], references: [id])
+  toStoreId    String?        @map("to_store_id") @db.Uuid
+  toStore      PharmacyStore? @relation(fields: [toStoreId], references: [id])
+  status       String         @db.VarChar(12)
+  shortReason  String?        @map("short_reason") @db.VarChar(200)
+  receivedAt   DateTime?      @map("received_at") @db.Timestamptz(6)
+  receivedById String?        @map("received_by_id") @db.Uuid
+  version      Int            @default(0)
+  createdAt    DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById  String         @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt    DateTime       @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById  String?        @map("updated_by_id") @db.Uuid
+
+  rows        PharmacyIssueRow[]
+  adjustments PharmacyStockAdjustment[]
+
+  @@index([indentId])
+  @@index([toUnitId, status])
+  @@index([toStoreId, status])
+  @@index([createdAt])
+  @@map("pharmacy_issue")
+}
+
+// One batch taken for an indent line. leg2_id is the source of the second step of a transfer (TRANSIT to the store): the first step uses this row's id, so the ledger's
+// unique (reason, source_id) holds for both. received_units is set once, when the unit acknowledges or the store receives.
+model PharmacyIssueRow {
+  id            String             @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  issueId       String             @map("issue_id") @db.Uuid
+  issue         PharmacyIssue      @relation(fields: [issueId], references: [id])
+  lineId        String             @map("line_id") @db.Uuid
+  line          PharmacyIndentLine @relation(fields: [lineId], references: [id])
+  itemId        String             @map("item_id") @db.Uuid
+  item          DrugItem           @relation(fields: [itemId], references: [id])
+  batchId       String             @map("batch_id") @db.Uuid
+  batch         DrugBatch          @relation(fields: [batchId], references: [id])
+  units         Int
+  receivedUnits Int?               @map("received_units")
+  leg2Id        String             @unique @default(dbgenerated("gen_random_uuid()")) @map("leg2_id") @db.Uuid
+  createdAt     DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String             @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime           @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?            @map("updated_by_id") @db.Uuid
+
+  adjustmentLines PharmacyAdjustmentLine[]
+
+  @@unique([issueId, lineId, batchId])
+  @@index([lineId])
+  @@index([batchId])
+  @@index([itemId])
+  @@map("pharmacy_issue_row")
+}
+
+// A stock count of one store (MAIN, PHARMACY or OT; number CNT/2026-27/000001). One OPEN at a time per store. Status OPEN, SUBMITTED, CLOSED, REJECTED, CANCELLED.
+model PharmacyStockCount {
+  id           String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  number       String        @unique @db.VarChar(30)
+  storeId      String        @map("store_id") @db.Uuid
+  store        PharmacyStore @relation(fields: [storeId], references: [id])
+  itemKind     String?       @map("item_kind") @db.VarChar(10)
+  status       String        @default("OPEN") @db.VarChar(9)
+  cancelReason String?       @map("cancel_reason") @db.VarChar(200)
+  version      Int           @default(0)
+  createdAt    DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById  String        @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt    DateTime      @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById  String?       @map("updated_by_id") @db.Uuid
+
+  lines       PharmacyCountLine[]
+  unrecorded  PharmacyCountUnrecorded[]
+  adjustments PharmacyStockAdjustment[]
+
+  @@unique([storeId], map: "pharmacy_stock_count_one_open", where: raw("((status)::text = ANY (ARRAY['OPEN'::text, 'SUBMITTED'::text]))"))
+  @@index([storeId, createdAt])
+  @@index([createdAt])
+  @@map("pharmacy_stock_count")
+}
+
+// One batch of the count sheet. The counter enters counted_units blind; the server stamps counted_at and system_units (the store's ledger total of the batch at that
+// moment, read under the batch's balance row lock) with it, so dispenses after the counting are never differences. reason and note come with the submit.
+model PharmacyCountLine {
+  id           String             @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  countId      String             @map("count_id") @db.Uuid
+  count        PharmacyStockCount @relation(fields: [countId], references: [id])
+  batchId      String             @map("batch_id") @db.Uuid
+  batch        DrugBatch          @relation(fields: [batchId], references: [id])
+  countedUnits Int?               @map("counted_units")
+  countedAt    DateTime?          @map("counted_at") @db.Timestamptz(6)
+  systemUnits  Int?               @map("system_units")
+  reason       String?            @db.VarChar(15)
+  note         String?            @db.VarChar(200)
+  revealedAt   DateTime?          @map("revealed_at") @db.Timestamptz(6)
+  createdAt    DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById  String             @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt    DateTime           @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById  String?            @map("updated_by_id") @db.Uuid
+
+  adjustmentLines PharmacyAdjustmentLine[]
+
+  @@unique([countId, batchId])
+  @@index([batchId])
+  @@map("pharmacy_count_line")
+}
+
+// A batch found during a count that the store has no record of: noted, shown on the review, never added to stock by an adjustment.
+model PharmacyCountUnrecorded {
+  id          String             @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  countId     String             @map("count_id") @db.Uuid
+  count       PharmacyStockCount @relation(fields: [countId], references: [id])
+  itemId      String             @map("item_id") @db.Uuid
+  item        DrugItem           @relation(fields: [itemId], references: [id])
+  batchNo     String             @map("batch_no") @db.VarChar(30)
+  expiryDate  DateTime           @map("expiry_date") @db.Date
+  units       Int
+  note        String?            @db.VarChar(200)
+  createdAt   DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String             @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime           @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?            @map("updated_by_id") @db.Uuid
+
+  @@unique([countId, itemId, batchNo])
+  @@index([itemId])
+  @@map("pharmacy_count_unrecorded")
+}
+
+// A stock adjustment waiting for approval (kind pharmacy.stock_adjustment, subject_id = this row's id): from a count, an expired write-off or a transit loss
+// (number ADJ/2026-27/000001). value_paise is the sum of its lines' values, the amount checked against the approver's limit (HIS37).
+model PharmacyStockAdjustment {
+  id          String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  number      String              @unique @db.VarChar(30)
+  source      String              @db.VarChar(17)
+  storeId     String              @map("store_id") @db.Uuid
+  store       PharmacyStore       @relation(fields: [storeId], references: [id])
+  countId     String?             @map("count_id") @db.Uuid
+  count       PharmacyStockCount? @relation(fields: [countId], references: [id])
+  issueId     String?             @map("issue_id") @db.Uuid
+  issue       PharmacyIssue?      @relation(fields: [issueId], references: [id])
+  status      String              @default("PENDING") @db.VarChar(9)
+  valuePaise  BigInt              @map("value_paise")
+  decidedAt   DateTime?           @map("decided_at") @db.Timestamptz(6)
+  version     Int                 @default(0)
+  createdAt   DateTime            @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String              @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime            @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?             @map("updated_by_id") @db.Uuid
+
+  lines PharmacyAdjustmentLine[]
+
+  @@index([storeId, status])
+  @@index([countId])
+  @@index([issueId])
+  @@index([createdAt])
+  @@map("pharmacy_stock_adjustment")
+}
+
+// One batch of an adjustment: the signed difference in units (never 0), its reason and its value (|difference| x cost per unit, rounded up to a whole paisa).
+// count_line_id (a count) or issue_row_id (a transit loss) names where the difference came from.
+model PharmacyAdjustmentLine {
+  id              String                  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  adjustmentId    String                  @map("adjustment_id") @db.Uuid
+  adjustment      PharmacyStockAdjustment @relation(fields: [adjustmentId], references: [id])
+  batchId         String                  @map("batch_id") @db.Uuid
+  batch           DrugBatch               @relation(fields: [batchId], references: [id])
+  differenceUnits Int                     @map("difference_units")
+  reason          String                  @db.VarChar(15)
+  note            String?                 @db.VarChar(200)
+  valuePaise      BigInt                  @map("value_paise")
+  countLineId     String?                 @map("count_line_id") @db.Uuid
+  countLine       PharmacyCountLine?      @relation(fields: [countLineId], references: [id])
+  issueRowId      String?                 @map("issue_row_id") @db.Uuid
+  issueRow        PharmacyIssueRow?       @relation(fields: [issueRowId], references: [id])
+  createdAt       DateTime                @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById     String                  @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt       DateTime                @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById     String?                 @map("updated_by_id") @db.Uuid
+
+  @@unique([adjustmentId, batchId])
+  @@index([batchId])
+  @@index([countLineId])
+  @@index([issueRowId])
+  @@map("pharmacy_adjustment_line")
+}

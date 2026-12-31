@@ -1,0 +1,111 @@
+// Leave and shift swaps (slice 30, Hospital HR 5; decision 0034). Everything Prisma cannot express (the overlap exclusion constraint of leave, CHECKs, triggers, grants, audit)
+// is hand-written SQL in migration 20261226120000_workforce_leave_swaps. Nothing is deleted. A leave's decision and a swap's decision are the approvals engine's
+// (kinds hr.leave and hr.shift_swap): the request is found through approval_request (kind, subject_id), so no column holds its id. A leave's REASON is personal: only the
+// person, HR and the decider read it, and it is in no roster, list another person sees, log line or report.
+
+enum HrLeaveType {
+  CASUAL
+  SICK
+  EARNED
+  MATERNITY
+  OTHER
+
+  @@map("hr_leave_type")
+}
+
+enum HrLeaveStatus {
+  WAITING
+  APPROVED
+  REJECTED
+  WITHDRAWN
+  CANCELLED
+
+  @@map("hr_leave_status")
+}
+
+enum HrSwapStatus {
+  PROPOSED
+  AGREED
+  DECLINED
+  WITHDRAWN
+  APPROVED
+  REJECTED
+
+  @@map("hr_swap_status")
+}
+
+model HrLeave {
+  id            String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  staffId       String        @map("staff_id") @db.Uuid
+  staff         Staff         @relation(fields: [staffId], references: [id])
+  type          HrLeaveType
+  fromDate      DateTime      @map("from_date") @db.Date
+  toDate        DateTime      @map("to_date") @db.Date
+  reason        String?       @db.VarChar(500)
+  status        HrLeaveStatus @default(WAITING)
+  decidedById   String?       @map("decided_by_id") @db.Uuid
+  decidedAt     DateTime?     @map("decided_at") @db.Timestamptz(6)
+  cancelReason  String?       @map("cancel_reason") @db.VarChar(200)
+  cancelledById String?       @map("cancelled_by_id") @db.Uuid
+  cancelledAt   DateTime?     @map("cancelled_at") @db.Timestamptz(6)
+  createdAt     DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String        @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime      @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?       @map("updated_by_id") @db.Uuid
+
+  covers  HrLeaveCover[]
+  entries HrRosterEntry[]
+
+  @@index([staffId, fromDate])
+  @@index([status])
+  @@map("hr_leave")
+}
+
+// A named cover for one rostered shift inside a leave (the shift is the leave person's ON_DUTY entry when the leave was asked for). Inserted with the leave, never changed.
+model HrLeaveCover {
+  id           String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  leaveId      String        @map("leave_id") @db.Uuid
+  leave        HrLeave       @relation(fields: [leaveId], references: [id])
+  entryId      String        @map("entry_id") @db.Uuid
+  entry        HrRosterEntry @relation(fields: [entryId], references: [id])
+  coverStaffId String        @map("cover_staff_id") @db.Uuid
+  coverStaff   Staff         @relation(fields: [coverStaffId], references: [id])
+  createdAt    DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById  String        @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt    DateTime      @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById  String?       @map("updated_by_id") @db.Uuid
+
+  @@unique([leaveId, entryId])
+  @@index([entryId])
+  @@index([coverStaffId])
+  @@map("hr_leave_cover")
+}
+
+// A swap of one published shift: the proposer's entry (give) and either the partner's entry on the same roster (an exchange) or none (the partner takes the shift over).
+model HrShiftSwap {
+  id             String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  giveEntryId    String        @map("give_entry_id") @db.Uuid
+  giveEntry      HrRosterEntry @relation("HrSwapGive", fields: [giveEntryId], references: [id])
+  takeEntryId    String?       @map("take_entry_id") @db.Uuid
+  takeEntry      HrRosterEntry? @relation("HrSwapTake", fields: [takeEntryId], references: [id], onDelete: Restrict)
+  proposerId     String        @map("proposer_staff_id") @db.Uuid
+  proposer       Staff         @relation("HrSwapProposer", fields: [proposerId], references: [id])
+  partnerId      String        @map("partner_staff_id") @db.Uuid
+  partner        Staff         @relation("HrSwapPartner", fields: [partnerId], references: [id])
+  status         HrSwapStatus  @default(PROPOSED)
+  declineNote    String?       @map("decline_note") @db.VarChar(200)
+  agreedAt       DateTime?     @map("agreed_at") @db.Timestamptz(6)
+  agreedById     String?       @map("agreed_by_id") @db.Uuid
+  decidedById    String?       @map("decided_by_id") @db.Uuid
+  decidedAt      DateTime?     @map("decided_at") @db.Timestamptz(6)
+  createdAt      DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById    String        @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt      DateTime      @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById    String?       @map("updated_by_id") @db.Uuid
+
+  @@unique([giveEntryId], map: "hr_shift_swap_one_open_give", where: raw("status = ANY (ARRAY['PROPOSED'::hr_swap_status, 'AGREED'::hr_swap_status])"))
+  @@unique([takeEntryId], map: "hr_shift_swap_one_open_take", where: raw("(status = ANY (ARRAY['PROPOSED'::hr_swap_status, 'AGREED'::hr_swap_status])) AND (take_entry_id IS NOT NULL)"))
+  @@index([proposerId, createdAt])
+  @@index([partnerId, createdAt])
+  @@map("hr_shift_swap")
+}

@@ -1,0 +1,283 @@
+// Radiology for OPD orders (Phase 1 slice 12, docs/decisions/0016-radiology.md).
+// Masters: a study definition per imaging service and its versioned, insert-only, PROVISIONAL sets (slot length,
+// contrast, preparation, report template), and the machines. Work: a booking IS the study (one row, BOOKED ->
+// CHECKED_IN -> STARTED -> FINISHED, or CANCELLED / NO_SHOW), its slot in rad_machine_block (the exclusion constraint
+// that forbids a double booking, shared with machine downtime), the report draft, frozen report versions (a release is
+// version 1, an amendment the next) and critical finding entries.
+// Rules in SQL (migration radiology_tables): guards in HIS19.
+
+enum RadModality {
+  XRAY
+  ULTRASOUND
+  CT
+  MRI
+
+  @@map("rad_modality")
+}
+
+enum RadDefinitionStatus {
+  PROVISIONAL
+  APPROVED
+
+  @@map("rad_definition_status")
+}
+
+enum RadBookingStatus {
+  BOOKED
+  CHECKED_IN
+  STARTED
+  FINISHED
+  CANCELLED
+  NO_SHOW
+
+  @@map("rad_booking_status")
+}
+
+enum RadBlockKind {
+  BOOKING
+  DOWNTIME
+
+  @@map("rad_block_kind")
+}
+
+model RadMachine {
+  id          String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code        String      @unique @db.VarChar(12)
+  name        String      @db.VarChar(60)
+  modality    RadModality
+  active      Boolean     @default(true)
+  version     Int         @default(0)
+  assetId     String?     @unique @map("asset_id") @db.Uuid // slice 32: the biomedical asset this machine is (set through facilities only)
+  asset       FacAsset?   @relation(fields: [assetId], references: [id])
+  outOfServiceSince DateTime? @map("out_of_service_since") @db.Timestamptz(6) // slice 32: set while the linked asset has an open breakdown (facilities, through radiology index.js)
+  createdAt   DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String      @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime    @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?     @map("updated_by_id") @db.Uuid
+
+  bookings RadBooking[]
+  downtime RadMachineDowntime[]
+  blocks   RadMachineBlock[]
+
+  @@map("rad_machine")
+}
+
+// One definition per imaging service; the modality never changes (its sets do).
+model RadStudyDefinition {
+  id          String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  serviceId   String          @unique @map("service_id") @db.Uuid
+  service     BillableService @relation(fields: [serviceId], references: [id])
+  modality    RadModality
+  createdAt   DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String          @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime        @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?         @map("updated_by_id") @db.Uuid
+
+  versions RadDefinitionVersion[]
+
+  @@map("rad_study_definition")
+}
+
+// A frozen, versioned set: slot length, contrast, preparation instructions and the report template.
+model RadDefinitionVersion {
+  id                 String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  definitionId       String              @map("definition_id") @db.Uuid
+  definition         RadStudyDefinition  @relation(fields: [definitionId], references: [id])
+  version            Int
+  status             RadDefinitionStatus @default(PROVISIONAL)
+  effectiveFrom      DateTime            @map("effective_from") @db.Date
+  slotMinutes        Int                 @map("slot_minutes")
+  usesContrast       Boolean             @map("uses_contrast")
+  preparation        String?             @db.VarChar(500)
+  templateTechnique  String              @map("template_technique") @db.VarChar(1000)
+  templateFindings   String              @map("template_findings") @db.VarChar(8000)
+  templateImpression String              @map("template_impression") @db.VarChar(2000)
+  note               String?             @db.VarChar(300)
+  // An APPROVED version names the approved radiology.study_setup_change request that wrote it (HIS20); a PROVISIONAL (seed) one has none.
+  approvalRequestId  String?             @unique @map("approval_request_id") @db.Uuid
+  createdAt          DateTime            @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById        String              @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt          DateTime            @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById        String?             @map("updated_by_id") @db.Uuid
+
+  bookings RadBooking[]
+
+  @@unique([definitionId, version])
+  @@map("rad_definition_version")
+}
+
+// A booking is the study. Its slot is the row in rad_machine_block (kept by triggers).
+model RadBooking {
+  id                    String               @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  accession             String               @unique @db.VarChar(15)
+  version               Int                  @default(0)
+  status                RadBookingStatus     @default(BOOKED)
+  orderItemId           String               @map("order_item_id") @db.Uuid
+  orderItem             ClinicalOrderItem    @relation(fields: [orderItemId], references: [id])
+  encounterId           String               @map("encounter_id") @db.Uuid
+  encounter             Encounter            @relation(fields: [encounterId], references: [id])
+  patientId             String               @map("patient_id") @db.Uuid
+  patient               Patient              @relation(fields: [patientId], references: [id])
+  machineId             String               @map("machine_id") @db.Uuid
+  machine               RadMachine           @relation(fields: [machineId], references: [id])
+  definitionVersionId   String               @map("definition_version_id") @db.Uuid
+  definitionVersion     RadDefinitionVersion @relation(fields: [definitionVersionId], references: [id])
+  slotMinutes           Int                  @map("slot_minutes")
+  startsAt              DateTime             @map("starts_at") @db.Timestamptz(6)
+  endsAt                DateTime             @map("ends_at") @db.Timestamptz(6)
+  cancelReason          String?              @map("cancel_reason") @db.VarChar(200)
+  cancelledAt           DateTime?            @map("cancelled_at") @db.Timestamptz(6)
+  cancelledById         String?              @map("cancelled_by_id") @db.Uuid
+  noShowAt              DateTime?            @map("no_show_at") @db.Timestamptz(6)
+  noShowById            String?              @map("no_show_by_id") @db.Uuid
+  idCheckedAt           DateTime?            @map("id_checked_at") @db.Timestamptz(6)
+  idCheckedById         String?              @map("id_checked_by_id") @db.Uuid
+  consentAt             DateTime?            @map("consent_at") @db.Timestamptz(6)
+  consentById           String?              @map("consent_by_id") @db.Uuid
+  startedAt             DateTime?            @map("started_at") @db.Timestamptz(6)
+  startedById           String?              @map("started_by_id") @db.Uuid
+  finishedAt            DateTime?            @map("finished_at") @db.Timestamptz(6)
+  finishedById          String?              @map("finished_by_id") @db.Uuid
+  contrastCreatinine    Decimal?             @map("contrast_creatinine") @db.Decimal(14, 4)
+  contrastCreatinineAt  DateTime?            @map("contrast_creatinine_at") @db.Timestamptz(6)
+  contrastLabResultId   String?              @map("contrast_lab_result_id") @db.Uuid
+  contrastReportVersion Int?                 @map("contrast_report_version")
+  createdAt             DateTime             @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById           String               @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt             DateTime             @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById           String?              @map("updated_by_id") @db.Uuid
+
+  block     RadMachineBlock?
+  draft     RadReportDraft?
+  reports   RadReportVersion[]
+  criticals RadCriticalEntry[]
+
+  // One live booking per order item (a cancelled or missed one frees the item to be booked again).
+  @@unique([orderItemId], map: "rad_booking_one_live", where: raw("status <> 'CANCELLED' AND status <> 'NO_SHOW'"))
+  @@index([machineId, startsAt])
+  @@index([encounterId])
+  @@index([patientId])
+  @@index([status, startsAt])
+  @@map("rad_booking")
+}
+
+model RadMachineDowntime {
+  id          String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  machineId   String     @map("machine_id") @db.Uuid
+  machine     RadMachine @relation(fields: [machineId], references: [id])
+  version     Int        @default(0)
+  startsAt    DateTime   @map("starts_at") @db.Timestamptz(6)
+  endsAt      DateTime   @map("ends_at") @db.Timestamptz(6)
+  reason      String     @db.VarChar(200)
+  endedAt     DateTime?  @map("ended_at") @db.Timestamptz(6)
+  endedById   String?    @map("ended_by_id") @db.Uuid
+  createdAt   DateTime   @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String     @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime   @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?    @map("updated_by_id") @db.Uuid
+
+  block RadMachineBlock?
+
+  @@index([machineId, startsAt])
+  @@map("rad_machine_downtime")
+}
+
+// The machine's time taken by a live booking or by downtime. Written only by the triggers on rad_booking and
+// rad_machine_downtime; the exclusion constraint rad_block_no_overlap (hand-written SQL) forbids two active blocks of
+// one machine overlapping.
+model RadMachineBlock {
+  id          String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  machineId   String              @map("machine_id") @db.Uuid
+  machine     RadMachine          @relation(fields: [machineId], references: [id])
+  kind        RadBlockKind
+  bookingId   String?             @unique @map("booking_id") @db.Uuid
+  booking     RadBooking?         @relation(fields: [bookingId], references: [id])
+  downtimeId  String?             @unique @map("downtime_id") @db.Uuid
+  downtime    RadMachineDowntime? @relation(fields: [downtimeId], references: [id])
+  startsAt    DateTime            @map("starts_at") @db.Timestamptz(6)
+  endsAt      DateTime            @map("ends_at") @db.Timestamptz(6)
+  active      Boolean
+  createdAt   DateTime            @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String              @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime            @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?             @map("updated_by_id") @db.Uuid
+
+  @@index([machineId, startsAt])
+  @@map("rad_machine_block")
+}
+
+// The radiologist's working text for a finished study; editable until it is released.
+model RadReportDraft {
+  id          String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  bookingId   String     @unique @map("booking_id") @db.Uuid
+  booking     RadBooking @relation(fields: [bookingId], references: [id])
+  version     Int        @default(0)
+  technique   String     @db.VarChar(1000)
+  findings    String     @db.VarChar(8000)
+  impression  String     @db.VarChar(2000)
+  critical    Boolean
+  createdAt   DateTime   @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String     @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime   @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?    @map("updated_by_id") @db.Uuid
+
+  @@map("rad_report_draft")
+}
+
+// Insert only: version 1 is the release (it carries the draft's text), later versions are amendments (with a reason).
+model RadReportVersion {
+  id           String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  bookingId    String     @map("booking_id") @db.Uuid
+  booking      RadBooking @relation(fields: [bookingId], references: [id])
+  versionNo    Int        @map("version_no")
+  reason       String?    @db.VarChar(200)
+  technique    String     @db.VarChar(1000)
+  findings     String     @db.VarChar(8000)
+  impression   String     @db.VarChar(2000)
+  critical     Boolean
+  releasedById String     @map("released_by_id") @db.Uuid
+  releasedAt   DateTime   @default(now()) @map("released_at") @db.Timestamptz(6)
+  createdAt    DateTime   @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById  String     @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt    DateTime   @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById  String?    @map("updated_by_id") @db.Uuid
+
+  criticals RadCriticalEntry[]
+
+  @@unique([bookingId, versionNo])
+  @@map("rad_report_version")
+}
+
+// A critical finding: opens when a report marked critical is released, closes once with a named recipient (the
+// radiologist records who was told, or the ordering doctor acknowledges). Overdue is computed from opened_at.
+model RadCriticalEntry {
+  id                    String               @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  bookingId             String               @map("booking_id") @db.Uuid
+  booking               RadBooking           @relation(fields: [bookingId], references: [id])
+  reportVersionId       String               @map("report_version_id") @db.Uuid
+  reportVersion         RadReportVersion     @relation(fields: [reportVersionId], references: [id])
+  encounterId           String               @map("encounter_id") @db.Uuid
+  patientId             String               @map("patient_id") @db.Uuid
+  patient               Patient              @relation(fields: [patientId], references: [id])
+  orderingDoctorStaffId String               @map("ordering_doctor_staff_id") @db.Uuid
+  releasedById          String               @map("released_by_id") @db.Uuid
+  openedAt              DateTime             @default(now()) @map("opened_at") @db.Timestamptz(6)
+  closedAt              DateTime?            @map("closed_at") @db.Timestamptz(6)
+  closedById            String?              @map("closed_by_id") @db.Uuid
+  closedHow             LabClosureKind?      @map("closed_how")
+  toName                String?              @map("to_name") @db.VarChar(80)
+  toRole                String?              @map("to_role") @db.VarChar(60)
+  how                   LabCommunicationHow?
+  toldAt                DateTime?            @map("told_at") @db.Timestamptz(6)
+  readBack              Boolean?             @map("read_back")
+  createdAt             DateTime             @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById           String               @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt             DateTime             @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById           String?              @map("updated_by_id") @db.Uuid
+
+  // One open entry per study.
+  @@unique([bookingId], map: "rad_critical_one_open", where: raw("closed_at IS NULL"))
+  @@index([openedAt])
+  @@index([patientId])
+  @@map("rad_critical_entry")
+}

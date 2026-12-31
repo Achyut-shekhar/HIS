@@ -1,0 +1,36 @@
+{
+  "name": "@his/frontend",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "dev:patient": "vite --config vite.patient.config.js",
+    "build:patient": "vite build --config vite.patient.config.js",
+    "build": "vite build && vite build --config vite.patient.config.js",
+    "preview": "vite preview",
+    "test": "vitest run --passWithNoTests"
+  },
+  "dependencies": {
+    "@fontsource-variable/inter": "5.3.2",
+    "@fontsource-variable/manrope": "5.3.2",
+    "@his/shared": "0.0.0",
+    "@mantine/core": "9.9.1",
+    "@mantine/hooks": "9.9.1",
+    "@tabler/icons-react": "3.58.0",
+    "@tanstack/react-query": "5.108.7",
+    "qrcode.react": "4.2.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "react-router": "8.5.4",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@testing-library/dom": "10.4.2",
+    "@testing-library/react": "16.3.3",
+    "@testing-library/user-event": "14.6.15",
+    "@vitejs/plugin-react": "6.3.1",
+    "jsdom": "31.2.0",
+    "vite": "8.4.2"
+  }
+}

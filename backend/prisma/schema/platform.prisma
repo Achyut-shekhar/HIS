@@ -1,0 +1,554 @@
+// Platform: staff logins, sessions, roles, organisation units, audit.
+
+enum PlatformUserKind {
+  HUMAN
+  SYSTEM // migrations, seeds, scheduled jobs; cannot log in
+  SERVICE // machines (analysers, SMS webhooks); API key, never cookies
+  DEVICE // enrolled board and kiosk screens
+
+  @@map("platform_user_kind")
+}
+
+enum PlatformUserStatus {
+  ACTIVE
+  LOCKED
+  DISABLED
+
+  @@map("platform_user_status")
+}
+
+model User {
+  id                 String             @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  username           String             @unique @db.VarChar(64) // stored lower-case
+  displayName        String             @map("display_name") @db.VarChar(200)
+  kind               PlatformUserKind   @default(HUMAN)
+  status             PlatformUserStatus @default(ACTIVE)
+  passwordHash       String?            @map("password_hash") // argon2id; null = cannot log in
+  passwordChangedAt  DateTime?          @map("password_changed_at") @db.Timestamptz(6)
+  mustChangePassword Boolean            @default(true) @map("must_change_password")
+  tokenVersion       Int                @default(0) @map("token_version") // bump = end every session
+  notSeenEncounters  Encounter[]        @relation("EncounterNotSeenBy") // visits closed as not seen by this user (opd slice 9)
+  accessEndsAt       DateTime?          @map("access_ends_at") @db.Timestamptz(6) // set by staff exit
+  staffId            String?            @unique @map("staff_id") @db.Uuid
+  staff              Staff?             @relation(fields: [staffId], references: [id])
+  version            Int                @default(0)
+  createdAt          DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById        String             @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt          DateTime           @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById        String?            @map("updated_by_id") @db.Uuid
+
+  sessions                Session[]
+  userRoles               UserRole[]
+  mfa                     UserMfa?
+  recoveryCodes           UserRecoveryCode[]
+  loginChallenges         LoginChallenge[]
+  privilegedAccessTargets PrivilegedAccessRequest[]  @relation("PrivilegedTarget")
+  registrationsVerified   ProfessionalRegistration[] @relation("RegistrationVerifiedBy")
+  registrationsRevoked    ProfessionalRegistration[] @relation("RegistrationRevokedBy")
+  cashierSessions         CashierSession[]
+  exceptionsPriced        ChargeException[]          @relation("ChargeExceptionResolvedBy") // charge exceptions this user priced (slice 10b)
+
+  @@map("app_user")
+}
+
+model Session {
+  id                String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId            String    @map("user_id") @db.Uuid
+  user              User      @relation(fields: [userId], references: [id])
+  tokenVersion      Int       @map("token_version") // the user's tokenVersion when the session began
+  lastSeenAt        DateTime  @default(now()) @map("last_seen_at") @db.Timestamptz(6)
+  idleTimeoutSec    Int       @map("idle_timeout_sec")
+  absoluteExpiresAt DateTime  @map("absolute_expires_at") @db.Timestamptz(6)
+  revokedAt         DateTime? @map("revoked_at") @db.Timestamptz(6)
+  revokedReason     String?   @map("revoked_reason") @db.VarChar(40)
+  compromisedAt     DateTime? @map("compromised_at") @db.Timestamptz(6)
+  ip                String?   @db.VarChar(64)
+  userAgent         String?   @map("user_agent") @db.VarChar(400)
+  // When the user last proved who they are in this session: completing the
+  // login (or the password change that re-issues it) or POST /auth/reauth.
+  // Sensitive actions need it within the last 5 minutes (requireRecentAuth).
+  reauthAt          DateTime? @map("reauth_at") @db.Timestamptz(6)
+  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById       String    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt         DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById       String?   @map("updated_by_id") @db.Uuid
+
+  refreshTokens RefreshToken[]
+
+  @@index([userId, revokedAt])
+  @@map("session")
+}
+
+// The database keeps only the SHA-256 of each refresh token. A session has at
+// most one active (unused, unrevoked) token at a time.
+model RefreshToken {
+  id            String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  sessionId     String    @map("session_id") @db.Uuid
+  session       Session   @relation(fields: [sessionId], references: [id])
+  tokenHash     String    @unique @map("token_hash") @db.Char(64)
+  usedAt        DateTime? @map("used_at") @db.Timestamptz(6)
+  revokedAt     DateTime? @map("revoked_at") @db.Timestamptz(6)
+  revokedReason String?   @map("revoked_reason") @db.VarChar(40)
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?   @map("updated_by_id") @db.Uuid
+
+  @@unique([sessionId], map: "refresh_token_one_active_per_session", where: raw("used_at IS NULL AND revoked_at IS NULL"))
+  @@index([sessionId])
+  @@map("refresh_token")
+}
+
+// Two-step login (TOTP, RFC 6238) for one user. The secret is stored only
+// encrypted (AES-256-GCM under TOTP_ENC_KEY, the user id as additional data).
+// enabledAt null: enrolment started, not yet confirmed (pendingUntil bounds
+// it). lastStep: the last accepted time step; a code is accepted only for a
+// later step, so a code cannot be replayed. Reports have no access.
+model UserMfa {
+  userId       String    @id @map("user_id") @db.Uuid
+  user         User      @relation(fields: [userId], references: [id])
+  secretEnc    Bytes     @map("secret_enc")
+  enabledAt    DateTime? @map("enabled_at") @db.Timestamptz(6)
+  lastStep     BigInt?   @map("last_step")
+  pendingUntil DateTime? @map("pending_until") @db.Timestamptz(6)
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById  String    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt    DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById  String?   @map("updated_by_id") @db.Uuid
+
+  @@map("user_mfa")
+}
+
+// One-use recovery codes for two-step login, each stored only as an argon2id
+// hash. usedAt is set once and never cleared (trigger
+// user_recovery_code_guard). A new set replaces the old one by marking the
+// old codes used; nothing is deleted. Reports have no access.
+model UserRecoveryCode {
+  id          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId      String    @map("user_id") @db.Uuid
+  user        User      @relation(fields: [userId], references: [id])
+  codeHash    String    @map("code_hash")
+  usedAt      DateTime? @map("used_at") @db.Timestamptz(6)
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?   @map("updated_by_id") @db.Uuid
+
+  @@index([userId])
+  @@map("user_recovery_code")
+}
+
+// The second step of a login: created after a correct password for a user
+// with two-step login, before any session exists. The browser holds the
+// token in a cookie; the database keeps only its SHA-256. At most 5 code
+// attempts (CHECK), used once (trigger login_challenge_guard). Reports have
+// no access.
+model LoginChallenge {
+  id          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tokenHash   String    @unique @map("token_hash") @db.Char(64)
+  userId      String    @map("user_id") @db.Uuid
+  user        User      @relation(fields: [userId], references: [id])
+  ip          String?   @db.VarChar(64)
+  expiresAt   DateTime  @map("expires_at") @db.Timestamptz(6)
+  attempts    Int       @default(0)
+  consumedAt  DateTime? @map("consumed_at") @db.Timestamptz(6)
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?   @map("updated_by_id") @db.Uuid
+
+  @@index([userId])
+  @@map("login_challenge")
+}
+
+model Role {
+  id                 String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code               String        @unique @db.VarChar(64)
+  name               String        @db.VarChar(200)
+  description        String?
+  isSystem           Boolean       @default(false) @map("is_system") // shipped with the code; not editable
+  // Holders must use two-step login (TOTP); a holder who has not enrolled gets
+  // a session that can only enrol. Seeded true for it_admin.
+  requiresTwoFactor  Boolean       @default(false) @map("requires_two_factor")
+  // Granting this role, or resetting the password or two-step login of a
+  // holder, needs a second IT administrator's approval. Seeded true for
+  // it_admin, hr_manager, hr_executive and billing_head.
+  grantNeedsApproval Boolean       @default(false) @map("grant_needs_approval")
+  // A clinical role: granted only to someone with a current verified
+  // professional registration of this profession, and a grant counts only
+  // while one exists. Seeded MEDICAL on doctor, PHARMACY on pharmacist. The
+  // app may set it where it is null, never clear or change it
+  // (trigger role_required_profession_guard).
+  requiredProfession HrProfession? @map("required_profession")
+  version            Int           @default(0)
+  createdAt          DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById        String        @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt          DateTime      @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById        String?       @map("updated_by_id") @db.Uuid
+
+  permissions              RolePermission[]
+  userRoles                UserRole[]
+  designationRoles         DesignationRole[]
+  privilegedAccessRequests PrivilegedAccessRequest[]
+
+  @@map("role")
+}
+
+// Permission codes are registered in shared/src/permissions.js; the table only
+// says which role holds which code.
+model RolePermission {
+  roleId      String   @map("role_id") @db.Uuid
+  role        Role     @relation(fields: [roleId], references: [id])
+  permission  String   @db.VarChar(100)
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?  @map("updated_by_id") @db.Uuid
+
+  @@id([roleId, permission])
+  @@map("role_permission")
+}
+
+// A grant of a role, hospital-wide (unitId null) or for one unit. Grants are
+// never deleted: revoking sets revokedAt, once (trigger user_role_guard, which
+// also refuses a grant to the acting user: nobody grants themselves a role).
+// At most one live (unrevoked) grant per user, role and unit, and one per
+// user and role hospital-wide: two partial unique indexes, because in a
+// plain unique index one NULL unit never equals another. An expired grant
+// that was never revoked still counts: revoke it before granting again.
+model UserRole {
+  id          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId      String    @map("user_id") @db.Uuid
+  user        User      @relation(fields: [userId], references: [id])
+  roleId      String    @map("role_id") @db.Uuid
+  role        Role      @relation(fields: [roleId], references: [id])
+  unitId      String?   @map("unit_id") @db.Uuid
+  unit        Unit?     @relation(fields: [unitId], references: [id])
+  expiresAt   DateTime? @map("expires_at") @db.Timestamptz(6)
+  revokedAt   DateTime? @map("revoked_at") @db.Timestamptz(6)
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?   @map("updated_by_id") @db.Uuid
+
+  @@unique([userId, roleId, unitId], map: "user_role_one_live_per_unit", where: raw("revoked_at IS NULL AND unit_id IS NOT NULL"))
+  @@unique([userId, roleId], map: "user_role_one_live_hospital_wide", where: raw("revoked_at IS NULL AND unit_id IS NULL"))
+  @@index([userId])
+  @@map("user_role")
+}
+
+model Department {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code        String   @unique @db.VarChar(32)
+  name        String   @db.VarChar(200)
+  active      Boolean  @default(true)
+  version     Int      @default(0)
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?  @map("updated_by_id") @db.Uuid
+
+  units Unit[]
+  staff Staff[]
+
+  // Billing: the services a department provides, and the catalogue lines naming it.
+  billableServices BillableService[]
+
+  // OPD: the visits to this department.
+  encounters           Encounter[]
+  catalogueChangeLines CatalogueChangeLine[]
+
+  // Referrals to the department and admission requests for it (slice 7).
+
+  caseReviews       CaseReview[] // slice 25: the death, LAMA and referral reviews of the department
+  alerts            Alert[] // slice 34
+  feedbackLinks     QaFeedbackLink[] // slice 35
+  feedbackResponses QaFeedbackResponse[] // slice 35
+  qaComplaints      QaComplaint[] // slice 35
+  referralsTo       OpdReferral[]
+  scheduleSessions  OpdScheduleSession[]
+  appointments      OpdAppointment[]
+  admissionRequests AdmissionRequest[]
+  hrRosters         HrRoster[] // slice 30: the department's weekly rosters
+  hrStaffingNorms   HrStaffingNorm[]
+  admissions        Admission[]
+
+  @@map("department")
+}
+
+enum PlatformUnitKind {
+  WARD
+  ICU
+  OPD
+  EMERGENCY
+  OT
+  LAB
+  RADIOLOGY
+  PHARMACY
+  STORE
+  OFFICE
+
+  @@map("platform_unit_kind")
+}
+
+model Unit {
+  id           String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code         String           @unique @db.VarChar(32)
+  name         String           @db.VarChar(200)
+  kind         PlatformUnitKind
+  departmentId String?          @map("department_id") @db.Uuid
+  department   Department?      @relation(fields: [departmentId], references: [id])
+  active       Boolean          @default(true)
+  version      Int              @default(0)
+  createdAt    DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById  String           @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt    DateTime         @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById  String?          @map("updated_by_id") @db.Uuid
+
+  userRoles                UserRole[]
+  privilegedAccessRequests PrivilegedAccessRequest[]
+  edCases                  EdCase[]
+  pharmacyStore            PharmacyStore? // slice 29: the store that sits on this unit
+  pharmacyIndents          PharmacyIndent[] // slice 29, part 3
+  pharmacyIssuesTo         PharmacyIssue[] // slice 29, part 3
+  beds                     Bed[]
+  transfersTo              Transfer[]
+  censusLines              CensusLine[]
+  censusCounts             CensusUnitCount[]
+  censusDeviceCounts       CensusDeviceCount[]
+  ipHandovers              IpHandover[]
+  hrRosters                HrRoster[] // slice 30: the unit's weekly nursing rosters
+  hrStaffingNorms          HrStaffingNorm[]
+  otTheatres               OtTheatre[]
+  facAssets                FacAsset[] // slice 32: where equipment and facilities sit
+  facRequests              FacRequest[] // slice 32: maintenance requests raised for this unit
+  facCleanAreas            FacCleanArea[] // slice 33: the areas cleaned on a schedule
+  facWasteEntries          FacWasteEntry[] // slice 33: biomedical waste recorded for this unit
+  facLicences              FacLicence[] // slice 33: licences held for this unit
+  facDuties                FacStatutoryDuty[] // slice 33: statutory duties of this unit
+  alerts                   Alert[] // slice 34: alerts raised for this unit
+  qaIncidents              QaIncident[] // slice 34: incidents that happened in this unit
+
+  @@map("unit")
+}
+
+// Written only by the audit trigger (SECURITY DEFINER). The app role has no
+// grant on this table at all, so it can neither read nor forge audit rows.
+// Partitioned by month in SQL; partitions live in the his_partitions schema.
+model AuditEvent {
+  id            String   @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  occurredAt    DateTime @default(now()) @map("occurred_at") @db.Timestamptz(6)
+  tableName     String   @map("table_name") @db.VarChar(63)
+  rowId         String   @map("row_id")
+  action        String   @db.VarChar(10) // INSERT | UPDATE | ACCESS
+  userId        String?  @map("user_id") @db.Uuid
+  requestId     String?  @map("request_id") @db.VarChar(64)
+  changedFields String[] @map("changed_fields") // names only, never values
+  rowDigest     String?  @map("row_digest") @db.Char(64) // SHA-256 of the new row
+
+  @@id([id, occurredAt])
+  @@index([tableName, rowId, occurredAt])
+  @@index([userId, occurredAt])
+  @@map("audit_event")
+}
+
+// Login failures, lockouts, refresh-token reuse. Insert-only for the app.
+model SecurityEvent {
+  id         String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  occurredAt DateTime @default(now()) @map("occurred_at") @db.Timestamptz(6)
+  kind       String   @db.VarChar(40)
+  userId     String?  @map("user_id") @db.Uuid
+  sessionId  String?  @map("session_id") @db.Uuid
+  ip         String?  @db.VarChar(64)
+  detail     Json?
+
+  @@index([kind, occurredAt])
+  @@index([userId, occurredAt])
+  @@map("security_event")
+}
+
+// Counters for rate-limiter-flexible (login lockout). Not a record: the only
+// table the app role may DELETE from.
+model RateLimit {
+  key    String  @id @db.VarChar(255)
+  points Int     @default(0)
+  expire BigInt?
+
+  @@map("rate_limit")
+}
+
+// One row per Idempotency-Key a user sent with a creating POST. Claimed inside the
+// business transaction, so a row survives only if that request committed. Holds the
+// created record's id and a SHA-256 of the parsed request, never bodies. The
+// outcome is written once (trigger idempotency_key_outcome_once).
+model IdempotencyKey {
+  id             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  key            String   @db.Uuid
+  scope          String   @db.VarChar(64) // "patients.register"
+  requestHash    String   @map("request_hash") @db.Char(64)
+  responseStatus Int?     @map("response_status") @db.SmallInt
+  resourceId     String?  @map("resource_id") @db.Uuid
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById    String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt      DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById    String?  @map("updated_by_id") @db.Uuid
+
+  @@unique([createdById, key], map: "idempotency_key_owner_key") // owner stamped by his_stamp, never by code
+  @@map("idempotency_key")
+}
+
+enum PlatformApprovalStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  WITHDRAWN // by the requester
+
+  @@map("platform_approval_status")
+}
+
+// One request for a second person's decision, for any registered kind
+// (tariff changes now; discounts and refunds later). The requester is
+// created_by_id, stamped by his_stamp. Decided once (trigger
+// approval_request_guard); decided_by_id and decided_at are set by that
+// trigger, never by code. The database refuses maker = checker.
+// summary is built by the kind's code from codes, counts and dates: never typed text or patient data.
+model ApprovalRequest {
+  id           String                 @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  kind         String                 @db.VarChar(64) // "billing.tariff_change"
+  subjectId    String                 @map("subject_id") @db.Uuid // the kind's own record (no FK: generic)
+  summary      String                 @db.VarChar(200)
+  payloadHash  String                 @map("payload_hash") @db.Char(64) // SHA-256 of the kind's payload at request time
+  status       PlatformApprovalStatus @default(PENDING)
+  decidedById  String?                @map("decided_by_id") @db.Uuid // no FK, like the stamp columns
+  decidedAt    DateTime?              @map("decided_at") @db.Timestamptz(6)
+  decisionNote String?                @map("decision_note") @db.VarChar(500)
+  createdAt    DateTime               @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById  String                 @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt    DateTime               @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById  String?                @map("updated_by_id") @db.Uuid
+
+  @@unique([kind, subjectId])
+  @@index([status, kind, createdAt])
+  @@index([createdById, createdAt])
+  @@map("approval_request")
+}
+
+enum PlatformPrivilegedAction {
+  GRANT_ROLE
+  RESET_PASSWORD
+  RESET_TWO_STEP
+
+  @@map("platform_privileged_action")
+}
+
+// One request for a second IT administrator's approval on a privileged
+// change (granting a role with grantNeedsApproval, or resetting the
+// password or two-step login of a privileged login). Insert-only; its
+// approval_request has kind 'platform.privileged_access' and subject_id = id.
+model PrivilegedAccessRequest {
+  id           String                   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  action       PlatformPrivilegedAction
+  targetUserId String                   @map("target_user_id") @db.Uuid
+  targetUser   User                     @relation("PrivilegedTarget", fields: [targetUserId], references: [id])
+  roleId       String?                  @map("role_id") @db.Uuid
+  role         Role?                    @relation(fields: [roleId], references: [id])
+  unitId       String?                  @map("unit_id") @db.Uuid
+  unit         Unit?                    @relation(fields: [unitId], references: [id])
+  expiresAt    DateTime?                @map("expires_at") @db.Timestamptz(6)
+  createdAt    DateTime                 @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById  String                   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt    DateTime                 @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById  String?                  @map("updated_by_id") @db.Uuid
+
+  @@index([targetUserId, action])
+  @@map("privileged_access_request")
+}
+
+// Gap-free counters (OPD tokens per doctor per day, receipt numbers per
+// financial year): one row per series and period. nextInSeries
+// (platform/numbering) takes the next value with INSERT ... ON CONFLICT DO
+// UPDATE ... RETURNING, so the row lock lasts until the caller's transaction
+// ends and a rollback leaves no gap. A value only ever moves up by one
+// (trigger number_series_counter_guard); a billing.receipt or opd.token.*
+// value commits only with the receipt or visit that carries it
+// (number_series_counter_used, deferred). Audit full.
+model NumberSeriesCounter {
+  series      String   @db.VarChar(60) // "billing.receipt", "opd.token.<doctor staff id>"
+  period      String   @db.VarChar(20) // "2627" (a financial year), "2026-12-15" (a hospital date)
+  lastValue   BigInt   @map("last_value") // the last value handed out, from 1
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?  @map("updated_by_id") @db.Uuid
+
+  @@id([series, period])
+  @@map("number_series_counter")
+}
+
+// The subject of a masters approval request (pharmacy.formulary_change, lab.test_setup_change,
+// radiology.study_setup_change): one proposed change, its payload exactly as validated ({ note, change }).
+// Insert only; the approval request's payload hash covers it.
+model MasterChange {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  kind        String   @db.VarChar(64)
+  op          String   @db.VarChar(30)
+  targetId    String?  @map("target_id") @db.Uuid // the generic, item, vendor, definition or service the op is about; null for creates of a new row and for DOSE_RULES
+  payload     Json
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?  @map("updated_by_id") @db.Uuid
+
+  @@index([kind, targetId])
+  @@map("master_change")
+}
+
+// The background worker (Phase 2 slice 17, docs/decisions/0021): one row per run of a scheduled job. (job, run_key) is the dedupe: run_key is the
+// hospital date of a daily job ("2026-12-17"), a month ("2026-12") or a minute slot of a frequent job. A run claims its row as a lease that a
+// heartbeat extends; a lapsed lease is taken over; a SUCCEEDED row never changes (job_run_guard, HIS24). error_code is a SQLSTATE or a
+// problem code, never a message. Audit: none (operational state, not records; heartbeats would only be noise).
+enum PlatformJobRunStatus {
+  RUNNING
+  SUCCEEDED
+  FAILED
+  SKIPPED // could not start for a missing setting (no MAINT_DATABASE_URL); not a failure
+  NEEDS_REVIEW // slice 28: ran to the end and found something for a person to look at (the Not billed check); counts as done, never claimed again
+
+  @@map("platform_job_run_status")
+}
+
+model JobRun {
+  id          String               @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  job         String               @db.VarChar(64)
+  runKey      String               @map("run_key") @db.VarChar(32)
+  status      PlatformJobRunStatus @default(RUNNING)
+  claimedBy   String               @map("claimed_by") @db.VarChar(80) // a worker label: host, process id and a random suffix
+  leaseUntil  DateTime             @map("lease_until") @db.Timestamptz(6)
+  heartbeatAt DateTime             @default(now()) @map("heartbeat_at") @db.Timestamptz(6)
+  startedAt   DateTime             @default(now()) @map("started_at") @db.Timestamptz(6) // of the latest claim
+  finishedAt  DateTime?            @map("finished_at") @db.Timestamptz(6)
+  attempts    Int                  @default(1)
+  triggeredBy String               @default("SCHEDULER") @map("triggered_by") @db.VarChar(16) // SCHEDULER, SWEEPER or START
+  errorCode   String?              @map("error_code") @db.VarChar(40)
+  counts      Json                 @default("{}") // { name: whole number }, e.g. { deleted: 120 }
+  createdAt   DateTime             @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@unique([job, runKey], map: "job_run_key")
+  @@index([job, startedAt(sort: Desc)], map: "job_run_recent")
+  @@map("job_run")
+}
+
+// Settings the API and the worker must agree on, so they live in the database, not in an environment variable two processes read.
+// Known keys only (app_setting_value CHECK): census_first_date (YYYY-MM-DD; unset = the census is not switched on) and
+// refresh_token_retention_days (whole days, default 90 when unset), round_due_time and handover_first_date (YYYY-MM-DD; unset = the "handover not done" flag is off). Set by `npm run setting:set -w backend` or the demo seed.
+model AppSetting {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  key         String   @unique @db.VarChar(64)
+  value       String   @db.VarChar(64)
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?  @map("updated_by_id") @db.Uuid
+
+  @@map("app_setting")
+}

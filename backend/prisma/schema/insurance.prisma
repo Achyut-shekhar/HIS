@@ -1,0 +1,153 @@
+// The insurance desk of cashless admissions (Phase 2 slice 27, E4 to E6; a manual tracker, BI1). One case per admission whose payer is an insurer, a TPA or a
+// government scheme; every step is an append-only event; the case row only follows its events (guards in SQLSTATE HIS35, migration 20261223110000 and
+// 20261223111000). Money is integer paise; policy numbers are stored in full (BI21), ID proofs as their last 4 characters.
+
+// The case of one admission. status follows the events only (ins_case_after_event): the database computes the new row from the old row and the event.
+model InsCase {
+  id                String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  admissionId       String    @map("admission_id") @db.Uuid
+  admission         Admission @relation(fields: [admissionId], references: [id])
+  patientId         String    @map("patient_id") @db.Uuid
+  patient           Patient   @relation(fields: [patientId], references: [id])
+  priceListId       String    @map("price_list_id") @db.Uuid
+  priceList         PriceList @relation(fields: [priceListId], references: [id])
+  status            String    @default("ELIGIBILITY") @db.VarChar(16)
+  statusSince       DateTime  @default(now()) @map("status_since") @db.Timestamptz(6)
+  queryFrom         String?   @map("query_from") @db.VarChar(16)
+  requestedPaise    BigInt?   @map("requested_paise")
+  approvedPaise     BigInt?   @map("approved_paise")
+  finalApprovedPaise BigInt?  @map("final_approved_paise")
+  finalReference    String?   @map("final_reference") @db.VarChar(40)
+  coPayPaise        BigInt?   @map("co_pay_paise")
+  nonPayablePaise   BigInt?   @map("non_payable_paise")
+  version           Int       @default(0)
+  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById       String    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt         DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById       String?   @map("updated_by_id") @db.Uuid
+
+  eligibilities InsCaseEligibility[]
+  events        InsCaseEvent[]
+  closes        InsClaimClose[]
+  credits       IpDischargeCredit[]
+  releases      RecordRelease[]
+
+  @@unique([admissionId], map: "ins_case_one_live", where: raw("((status)::text <> 'CANCELLED'::text)"))
+  @@index([patientId])
+  @@index([priceListId])
+  @@index([status, statusSince])
+  @@map("ins_case")
+}
+
+// One saving of eligibility (a new row each time, the latest counts). The policy number is shown only to billing.insurance.read.
+model InsCaseEligibility {
+  id                      String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  caseId                  String    @map("case_id") @db.Uuid
+  case                    InsCase   @relation(fields: [caseId], references: [id])
+  priceListId             String    @map("price_list_id") @db.Uuid
+  priceList               PriceList @relation(fields: [priceListId], references: [id])
+  policyNumber            String    @map("policy_number") @db.VarChar(40)
+  memberName              String    @map("member_name") @db.VarChar(80)
+  relationship            String    @db.VarChar(8)
+  policyValidUntil        DateTime  @map("policy_valid_until") @db.Date
+  policyWarningAcknowledged Boolean @default(false) @map("policy_warning_acknowledged")
+  idProofType             String    @map("id_proof_type") @db.VarChar(20)
+  idProofLast4            String    @map("id_proof_last4") @db.VarChar(4)
+  sumInsuredPaise         BigInt?   @map("sum_insured_paise")
+  coPayPercent            Int?      @map("co_pay_percent")
+  eligibleBedClass        String?   @map("eligible_bed_class") @db.VarChar(12)
+  eligibleRoomRentPaise   BigInt?   @map("eligible_room_rent_paise")
+  consentSignedOn         DateTime? @map("consent_signed_on") @db.Date
+  createdAt               DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById             String    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt               DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById             String?   @map("updated_by_id") @db.Uuid
+
+  @@index([caseId, createdAt])
+  @@index([priceListId])
+  @@map("ins_case_eligibility")
+}
+
+// The seeded reasons a payer deducts (BI17).
+model InsDeductionReason {
+  code        String   @id @db.VarChar(24)
+  label       String   @db.VarChar(60)
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?  @map("updated_by_id") @db.Uuid
+
+  events InsCaseEvent[]
+
+  @@map("ins_deduction_reason")
+}
+
+// One step of a case. Append-only. `seq` orders events of one case. amount_paise: the requested, approved, paid, deducted or written-off amount of the step.
+model InsCaseEvent {
+  id              String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  seq             BigInt              @unique @default(autoincrement())
+  caseId          String              @map("case_id") @db.Uuid
+  case            InsCase             @relation(fields: [caseId], references: [id])
+  kind            String              @db.VarChar(16)
+  occurredAt      DateTime            @map("occurred_at") @db.Timestamptz(6)
+  receivedOn      DateTime?           @map("received_on") @db.Date
+  reference       String?             @db.VarChar(40)
+  amountPaise     BigInt?             @map("amount_paise")
+  howSent         String?             @map("how_sent") @db.VarChar(6)
+  note            String?             @db.VarChar(1000)
+  deductionReason String?             @map("deduction_reason") @db.VarChar(24)
+  reason          InsDeductionReason? @relation(fields: [deductionReason], references: [code])
+  documents       String[]
+  releaseId       String?             @map("release_id") @db.Uuid
+  release         RecordRelease?      @relation(fields: [releaseId], references: [id])
+  closeId         String?             @map("close_id") @db.Uuid
+  close           InsClaimClose?      @relation(fields: [closeId], references: [id])
+  details         Json                @default("{}") @db.JsonB
+  createdAt       DateTime            @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById     String              @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt       DateTime            @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById     String?             @map("updated_by_id") @db.Uuid
+
+  @@index([caseId, seq])
+  @@index([releaseId])
+  @@index([closeId])
+  @@index([deductionReason])
+  @@map("ins_case_event")
+}
+
+// A proposed write-off closing a claim (kind billing.claim_close, subject_id = this row's id): the billing head decides.
+model InsClaimClose {
+  id            String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  caseId        String    @map("case_id") @db.Uuid
+  case          InsCase   @relation(fields: [caseId], references: [id])
+  writeOffPaise BigInt    @map("write_off_paise")
+  reason        String    @db.VarChar(300)
+  status        String    @default("PENDING") @db.VarChar(9) // PENDING, APPROVED, REJECTED, WITHDRAWN
+  decidedAt     DateTime? @map("decided_at") @db.Timestamptz(6)
+  version       Int       @default(0)
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?   @map("updated_by_id") @db.Uuid
+
+  events InsCaseEvent[]
+
+  @@unique([caseId], map: "ins_claim_close_one_pending", where: raw("((status)::text = 'PENDING'::text)"))
+  @@map("ins_claim_close")
+}
+
+// Claim upload days of a payer (BI14): append-only, the latest row of a list counts, the default is 7 when a list has none.
+model InsPayerRule {
+  id              String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  priceListId     String    @map("price_list_id") @db.Uuid
+  priceList       PriceList @relation(fields: [priceListId], references: [id])
+  claimUploadDays Int       @map("claim_upload_days")
+  note            String?   @db.VarChar(300)
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById     String    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt       DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById     String?   @map("updated_by_id") @db.Uuid
+
+  @@index([priceListId, createdAt])
+  @@map("ins_payer_rule")
+}

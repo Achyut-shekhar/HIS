@@ -1,0 +1,43 @@
+/* The waste handover record and the waste reports (slice 33): a full-width printout on one page, from the screen's own copy by usePrint(). */
+.his-slip.his-waste {
+  max-width: none;
+  padding: 3mm;
+  border: none;
+}
+
+.his-waste h1 {
+  font-size: 15pt;
+  margin: 0 0 1mm;
+}
+
+.his-waste-meta {
+  font-size: 10pt;
+  margin: 0 0 2mm;
+}
+
+.his-waste table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 10pt;
+  margin-bottom: 4mm;
+}
+
+.his-waste th,
+.his-waste td {
+  border: 1px solid #000;
+  padding: 1mm 2mm;
+  text-align: left;
+}
+
+.his-waste-sign {
+  display: flex;
+  gap: 10mm;
+  margin-top: 18mm;
+  font-size: 10pt;
+}
+
+.his-waste-sign > div {
+  flex: 1;
+  border-top: 1px solid #000;
+  padding-top: 1mm;
+}

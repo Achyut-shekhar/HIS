@@ -1,0 +1,11 @@
+/* The screen font (Manrope) turns the three characters "(c)" into a copyright sign through its "liga" feature, so the cause-of-death
+   line "(c) Due to ..." read as "(c)" -> a copyright sign. Medical forms use "(a)", "(b)", "(c)" as labels: no ligatures anywhere. */
+html,
+body,
+input,
+textarea,
+select,
+button {
+  font-variant-ligatures: none;
+  font-feature-settings: "liga" 0, "clig" 0, "calt" 0;
+}

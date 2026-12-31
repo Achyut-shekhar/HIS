@@ -1,0 +1,1363 @@
+// The inpatient module (Phase 1 slice 7, docs/decisions/0010-visit-outcome.md).
+// For now only the admission request the doctor raises at the end of an OPD
+// visit and the admission desk handles on the current process (the patient is
+// admitted outside the portal); beds and admissions come with Phase 2.
+// Rules in SQL (migration visit_outcome): guards in HIS16.
+
+enum InpatientWardType {
+  GENERAL
+  SEMI_PRIVATE
+  PRIVATE
+  ICU
+  HDU
+
+  @@map("inpatient_ward_type")
+}
+
+enum InpatientUrgency {
+  ROUTINE
+  URGENT
+
+  @@map("inpatient_urgency")
+}
+
+enum InpatientAdmissionStatus {
+  REQUESTED
+  ADMITTED // slice 16: a portal admission has a bed allotted (set at allotment, back to REQUESTED if it is cancelled or undone)
+  ADMITTED_EXTERNALLY
+  CANCELLED
+
+  @@map("inpatient_admission_status")
+}
+
+model AdmissionRequest {
+  id                String                   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  patientId         String                   @map("patient_id") @db.Uuid
+  patient           Patient                  @relation(fields: [patientId], references: [id])
+  sourceEncounterId String                   @map("source_encounter_id") @db.Uuid
+  sourceEncounter   Encounter                @relation(fields: [sourceEncounterId], references: [id])
+  departmentId      String                   @map("department_id") @db.Uuid
+  department        Department               @relation(fields: [departmentId], references: [id])
+  consultantStaffId String                   @map("consultant_staff_id") @db.Uuid
+  consultant        Staff                    @relation(fields: [consultantStaffId], references: [id])
+  wardType          InpatientWardType        @map("ward_type")
+  urgency           InpatientUrgency
+  diagnosisCode     String?                  @map("diagnosis_code") @db.VarChar(16)
+  diagnosis         Icd10Code?               @relation(fields: [diagnosisCode], references: [code])
+  diagnosisText     String?                  @map("diagnosis_text") @db.VarChar(200)
+  note              String?                  @db.VarChar(500)
+  status            InpatientAdmissionStatus @default(REQUESTED)
+  requestedAt       DateTime                 @default(now()) @map("requested_at") @db.Timestamptz(6)
+  handledAt         DateTime?                @map("handled_at") @db.Timestamptz(6)
+  handledById       String?                  @map("handled_by_id") @db.Uuid
+  externalIpNumber  String?                  @map("external_ip_number") @db.VarChar(30)
+  cancelReason      String?                  @map("cancel_reason") @db.VarChar(200)
+  version           Int                      @default(0)
+  createdAt         DateTime                 @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById       String                   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt         DateTime                 @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById       String?                  @map("updated_by_id") @db.Uuid
+
+  admissions    Admission[]
+  outcome       VisitOutcome?
+  edDisposition EdDisposition?
+
+  @@index([patientId])
+  @@index([sourceEncounterId])
+  @@index([status, urgency, requestedAt])
+  @@index([departmentId])
+  @@index([consultantStaffId])
+  @@index([diagnosisCode])
+  @@map("admission_request")
+}
+
+// ---- Admission, beds and deposits (Phase 2 slice 16, docs/decisions/0020-admission-beds.md)
+// An admission is started from a REQUESTED admission request and owns an IPD encounter. Beds are always in exactly one state
+// (bed_state); every change is an insert-only bed_state_event. A bed stay (bed_stay) is the interval a patient holds a bed:
+// no two live stays overlap on a bed (exclusion constraint, hand-written SQL) and an admission has at most one open stay.
+// Rules in SQL (migration inpatient_tables): guards in HIS23. Columns the guards stamp (times, versions) are never typed by the services.
+// Frozen or insert-only tables carry no UPDATE grant: estimate and lines, assessment, wristband print, bed state event, waiver (status only).
+
+enum AdmissionStatus {
+  STARTED
+  ALLOTTED
+  IN_WARD
+  CANCELLED
+  ENDED // slice 24: the stay ended (planned discharge; the other ways of ending come next)
+
+  @@map("admission_status")
+}
+
+enum BedState {
+  VACANT_CLEAN
+  RESERVED
+  OCCUPIED
+  VACANT_DIRTY
+  CLEANING
+  BLOCKED
+
+  @@map("bed_state")
+}
+
+enum TransferStatus {
+  REQUESTED
+  BED_HELD
+  DONE
+  CANCELLED
+
+  @@map("transfer_status")
+}
+
+enum DepositWaiverStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  WITHDRAWN
+
+  @@map("deposit_waiver_status")
+}
+
+// The five bed classes (codes as InpatientWardType). service_id is the ACCOMMODATION service whose tariff is the room rate.
+model BedClass {
+  id                String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code              InpatientWardType @unique
+  name              String            @db.VarChar(60)
+  serviceId         String            @map("service_id") @db.Uuid
+  service           BillableService   @relation(fields: [serviceId], references: [id])
+  active            Boolean           @default(true)
+  version           Int               @default(0)
+  approvalRequestId String?           @unique @map("approval_request_id") @db.Uuid // the approved CLASS_UPDATE behind its last change (null: as seeded)
+  createdAt         DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById       String            @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt         DateTime          @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById       String?           @map("updated_by_id") @db.Uuid
+
+  beds          Bed[]
+  depositRule   DepositRule?
+  waivers       DepositWaiver[]
+  censusLines   CensusLine[]
+  serviceEvents BedClassServiceEvent[]
+
+  @@map("bed_class")
+}
+
+// The minimum deposit and the low-balance line per bed class. PROVISIONAL until the hospital confirms (AD17); editing comes in slice 17.
+model DepositRule {
+  id                String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  bedClassId        String   @unique @map("bed_class_id") @db.Uuid
+  bedClass          BedClass @relation(fields: [bedClassId], references: [id])
+  minimumPaise      BigInt   @map("minimum_paise")
+  lowBalancePaise   BigInt   @map("low_balance_paise")
+  status            String   @default("PROVISIONAL") @db.VarChar(12)
+  version           Int      @default(0)
+  approvalRequestId String?  @unique @map("approval_request_id") @db.Uuid // the approved DEPOSIT_RULE behind APPROVED values (null while PROVISIONAL)
+  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById       String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt         DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById       String?  @map("updated_by_id") @db.Uuid
+
+  @@map("deposit_rule")
+}
+
+// A bed. state moves only along the state machine (shared/inpatient-rules.js BED_TRANSITIONS, mirrored by a trigger), with
+// change_via (and the cause ids) set on the same UPDATE: the trigger copies them to the bed_state_event it writes.
+model Bed {
+  id                String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code              String   @unique @db.VarChar(20)
+  unitId            String   @map("unit_id") @db.Uuid
+  unit              Unit     @relation(fields: [unitId], references: [id])
+  bedClassId        String   @map("bed_class_id") @db.Uuid
+  bedClass          BedClass @relation(fields: [bedClassId], references: [id])
+  state             BedState @default(VACANT_CLEAN)
+  stateSince        DateTime @default(now()) @map("state_since") @db.Timestamptz(6)
+  blockedReason     String?  @map("blocked_reason") @db.VarChar(200)
+  changeVia         String?  @map("change_via") @db.VarChar(16)
+  changeReason      String?  @map("change_reason") @db.VarChar(300)
+  changeAdmissionId String?  @map("change_admission_id") @db.Uuid
+  changeTransferId  String?  @map("change_transfer_id") @db.Uuid
+  active            Boolean  @default(true)
+  version           Int      @default(0)
+  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById       String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt         DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById       String?  @map("updated_by_id") @db.Uuid
+
+  events       BedStateEvent[]
+  reservations BedReservation[]
+  stays        BedStay[]
+  censusLines  CensusLine[]
+  activeEvents BedActiveEvent[]
+
+  @@index([unitId, state])
+  @@index([bedClassId])
+  @@map("bed")
+}
+
+// Insert-only history of every bed state change (written by the bed trigger). from_state is null for the first row of a bed.
+model BedStateEvent {
+  id          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  bedId       String    @map("bed_id") @db.Uuid
+  bed         Bed       @relation(fields: [bedId], references: [id])
+  fromState   BedState? @map("from_state")
+  toState     BedState  @map("to_state")
+  via         String    @db.VarChar(16)
+  reason      String?   @db.VarChar(300)
+  admissionId String?   @map("admission_id") @db.Uuid
+  transferId  String?   @map("transfer_id") @db.Uuid
+  at          DateTime  @default(now()) @db.Timestamptz(6)
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?   @map("updated_by_id") @db.Uuid
+
+  @@index([bedId, at])
+  @@index([at])
+  @@map("bed_state_event")
+}
+
+model Admission {
+  id                 String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  admissionNo        String            @unique @map("admission_no") @db.VarChar(20)
+  admissionRequestId String            @map("admission_request_id") @db.Uuid
+  admissionRequest   AdmissionRequest  @relation(fields: [admissionRequestId], references: [id])
+  patientId          String            @map("patient_id") @db.Uuid
+  patient            Patient           @relation(fields: [patientId], references: [id])
+  encounterId        String            @unique @map("encounter_id") @db.Uuid
+  encounter          Encounter         @relation(fields: [encounterId], references: [id])
+  departmentId       String            @map("department_id") @db.Uuid
+  department         Department        @relation(fields: [departmentId], references: [id])
+  consultantStaffId  String            @map("consultant_staff_id") @db.Uuid
+  consultant         Staff             @relation(fields: [consultantStaffId], references: [id])
+  priceListId        String            @map("price_list_id") @db.Uuid
+  priceList          PriceList         @relation(fields: [priceListId], references: [id])
+  payerKind          OpdPayerKind      @map("payer_kind")
+  panelReference     String?           @map("panel_reference") @db.VarChar(40)
+  isEmergency        Boolean           @default(false) @map("is_emergency")
+  requestedWardType  InpatientWardType @map("requested_ward_type")
+  urgency            InpatientUrgency
+  status             AdmissionStatus   @default(STARTED)
+  startedAt          DateTime          @default(now()) @map("started_at") @db.Timestamptz(6)
+  allottedAt         DateTime?         @map("allotted_at") @db.Timestamptz(6)
+  wardArrivedAt      DateTime?         @map("ward_arrived_at") @db.Timestamptz(6)
+  cancelledAt        DateTime?         @map("cancelled_at") @db.Timestamptz(6)
+  cancelReason       String?           @map("cancel_reason") @db.VarChar(300)
+  version            Int               @default(0)
+  createdAt          DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById        String            @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt          DateTime          @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById        String?           @map("updated_by_id") @db.Uuid
+
+  estimates           AdmissionEstimate[]
+  consents            AdmissionConsent[]
+  reservations        BedReservation[]
+  stays               BedStay[]
+  transfers           Transfer[]
+  assessments         NursingAssessment[]
+  roundNotes          IpRoundNote[]
+  observations        IpObservation[]
+  icuObservations     IpIcuObservation[]
+  deviceEpisodes      IpDeviceEpisode[]
+  dischargeAdvice     IpDischargeAdvice[]
+  summaryVersions     IpDischargeSummaryVersion[]
+  dischargeClearances IpDischargeClearance[]
+  gatePasses          IpGatePass[]
+  end                 AdmissionEnd?
+  feedbackLinks       QaFeedbackLink[] // slice 35
+  feedbackResponses   QaFeedbackResponse[] // slice 35
+  qaComplaints        QaComplaint[] // slice 35
+
+  endRecords         IpEndRecord[]
+  ewsReviews         IpEwsReview[]
+  fluidEntries       IpFluidEntry[]
+  riskAssessments    IpRiskAssessment[]
+  handoverNotes      IpHandoverNote[]
+  dietOrders         IpDietOrder[]
+  otBookings         OtBooking[]
+  medOrders          IpMedOrder[]
+  medAdministrations IpMedAdministration[]
+  ipDispenses        IpDispense[]
+  ipMedReturns       IpMedReturn[]
+  prints             WristbandPrint[]
+  waivers            DepositWaiver[]
+  censusLines        CensusLine[]
+  ipDischargeCredits IpDischargeCredit[]
+  ipBill             IpBill?
+  payerChanges       IpPayerChange[] // slice 27
+  admissionPackages  IpAdmissionPackage[]
+  packageChanges     IpPackageChange[]
+  insCases           InsCase[]
+  ipConcessions      IpConcession[]
+  mrdChart           MrdChart? // slice 26
+  recordReleaseItems RecordReleaseItem[] // slice 26
+
+  @@unique([patientId], map: "admission_one_live_per_patient", where: raw("status <> 'CANCELLED' AND status <> 'ENDED'"))
+  @@unique([admissionRequestId], map: "admission_one_live_per_request", where: raw("status <> 'CANCELLED'"))
+  @@index([status, startedAt])
+  @@index([departmentId])
+  @@map("admission")
+}
+
+// Frozen. A new estimate supersedes the last (the highest version_no); none is ever changed.
+model AdmissionEstimate {
+  id           String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  admissionId  String            @map("admission_id") @db.Uuid
+  admission    Admission         @relation(fields: [admissionId], references: [id])
+  versionNo    Int               @map("version_no")
+  bedClass     InpatientWardType @map("bed_class")
+  expectedDays Int               @map("expected_days")
+  priceListId  String            @map("price_list_id") @db.Uuid
+  priceList    PriceList         @relation(fields: [priceListId], references: [id])
+  totalPaise   BigInt            @map("total_paise")
+  createdAt    DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById  String            @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt    DateTime          @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById  String?           @map("updated_by_id") @db.Uuid
+
+  lines AdmissionEstimateLine[]
+
+  @@unique([admissionId, versionNo])
+  @@map("admission_estimate")
+}
+
+model AdmissionEstimateLine {
+  id             String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  estimateId     String            @map("estimate_id") @db.Uuid
+  estimate       AdmissionEstimate @relation(fields: [estimateId], references: [id])
+  lineNo         Int               @map("line_no")
+  serviceId      String            @map("service_id") @db.Uuid
+  service        BillableService   @relation(fields: [serviceId], references: [id])
+  kind           String            @db.VarChar(5)
+  quantity       Int
+  unitPricePaise BigInt?           @map("unit_price_paise")
+  lineTotalPaise BigInt?           @map("line_total_paise")
+  createdAt      DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById    String            @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt      DateTime          @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById    String?           @map("updated_by_id") @db.Uuid
+
+  @@unique([estimateId, lineNo])
+  @@map("admission_estimate_line")
+}
+
+// Frozen but for the void (voided_* set once). The recording user (the witness) is created_by_id.
+model AdmissionConsent {
+  id                 String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  admissionId        String    @map("admission_id") @db.Uuid
+  admission          Admission @relation(fields: [admissionId], references: [id])
+  kind               String    @default("GENERAL") @db.VarChar(12)
+  formNo             String    @map("form_no") @db.VarChar(30)
+  signerKind         String    @map("signer_kind") @db.VarChar(10)
+  signerName         String?   @map("signer_name") @db.VarChar(100)
+  signerRelationship String?   @map("signer_relationship") @db.VarChar(40)
+  signerPhone        String?   @map("signer_phone") @db.Char(10)
+  language           String    @db.VarChar(10)
+  signedAt           DateTime  @map("signed_at") @db.Timestamptz(6)
+  voidedAt           DateTime? @map("voided_at") @db.Timestamptz(6)
+  voidedById         String?   @map("voided_by_id") @db.Uuid
+  voidReason         String?   @map("void_reason") @db.VarChar(300)
+  createdAt          DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById        String    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt          DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById        String?   @map("updated_by_id") @db.Uuid
+
+  @@unique([admissionId, kind], map: "admission_consent_one_live", where: raw("voided_at IS NULL"))
+  @@index([admissionId])
+  @@map("admission_consent")
+}
+
+// A bed held for an admission, or for a transfer (no expiry). "Live" in SQL is released_at IS NULL (an expired hold stays
+// until the next allotment or release of that bed records it as EXPIRED); the expiry itself is computed from expires_at.
+model BedReservation {
+  id                    String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  bedId                 String     @map("bed_id") @db.Uuid
+  bed                   Bed        @relation(fields: [bedId], references: [id])
+  admissionId           String?    @map("admission_id") @db.Uuid
+  admission             Admission? @relation(fields: [admissionId], references: [id])
+  transferId            String?    @map("transfer_id") @db.Uuid
+  transfer              Transfer?  @relation(fields: [transferId], references: [id])
+  reservedAt            DateTime   @default(now()) @map("reserved_at") @db.Timestamptz(6)
+  expiresAt             DateTime?  @map("expires_at") @db.Timestamptz(6)
+  releasedAt            DateTime?  @map("released_at") @db.Timestamptz(6)
+  releaseReason         String?    @map("release_reason") @db.VarChar(12)
+  classDifferenceReason String?    @map("class_difference_reason") @db.VarChar(300)
+  version               Int        @default(0)
+  createdAt             DateTime   @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById           String     @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt             DateTime   @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById           String?    @map("updated_by_id") @db.Uuid
+
+  @@unique([bedId], map: "bed_reservation_one_live", where: raw("released_at IS NULL"))
+  @@unique([admissionId], map: "bed_reservation_one_live_per_admission", where: raw("released_at IS NULL AND admission_id IS NOT NULL"))
+  @@unique([transferId], map: "bed_reservation_one_live_per_transfer", where: raw("released_at IS NULL AND transfer_id IS NOT NULL"))
+  @@index([bedId])
+  @@map("bed_reservation")
+}
+
+// The interval a patient holds a bed. The exclusion constraint bed_stay_no_overlap (btree_gist) and the one-open-stay index
+// are hand-written SQL. class is copied from the bed at the start (it sets the room tariff).
+model BedStay {
+  id                    String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  admissionId           String    @map("admission_id") @db.Uuid
+  admission             Admission @relation(fields: [admissionId], references: [id])
+  bedId                 String    @map("bed_id") @db.Uuid
+  bed                   Bed       @relation(fields: [bedId], references: [id])
+  bedClassId            String    @map("bed_class_id") @db.Uuid
+  startedAt             DateTime  @default(now()) @map("started_at") @db.Timestamptz(6)
+  endedAt               DateTime? @map("ended_at") @db.Timestamptz(6)
+  voidedAt              DateTime? @map("voided_at") @db.Timestamptz(6)
+  voidReason            String?   @map("void_reason") @db.VarChar(300)
+  transferId            String?   @map("transfer_id") @db.Uuid
+  transfer              Transfer? @relation(fields: [transferId], references: [id])
+  classDifferenceReason String?   @map("class_difference_reason") @db.VarChar(300)
+  createdAt             DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById           String    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt             DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById           String?   @map("updated_by_id") @db.Uuid
+
+  censusLines CensusLine[]
+
+  @@unique([admissionId], map: "bed_stay_one_open_per_admission", where: raw("ended_at IS NULL AND voided_at IS NULL"))
+  @@index([bedId])
+  @@index([admissionId])
+  @@map("bed_stay")
+}
+
+model Transfer {
+  id                String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  admissionId       String            @map("admission_id") @db.Uuid
+  admission         Admission         @relation(fields: [admissionId], references: [id])
+  requestedWardType InpatientWardType @map("requested_ward_type")
+  unitId            String?           @map("unit_id") @db.Uuid
+  unit              Unit?             @relation(fields: [unitId], references: [id])
+  reason            String            @db.VarChar(300)
+  urgency           InpatientUrgency
+  status            TransferStatus    @default(REQUESTED)
+  requestedAt       DateTime          @default(now()) @map("requested_at") @db.Timestamptz(6)
+  requestedById     String            @default(dbgenerated("his_current_user_id()")) @map("requested_by_id") @db.Uuid
+  bedHeldAt         DateTime?         @map("bed_held_at") @db.Timestamptz(6)
+  doneAt            DateTime?         @map("done_at") @db.Timestamptz(6)
+  doneById          String?           @map("done_by_id") @db.Uuid
+  cancelledAt       DateTime?         @map("cancelled_at") @db.Timestamptz(6)
+  cancelReason      String?           @map("cancel_reason") @db.VarChar(300)
+  version           Int               @default(0)
+  createdAt         DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById       String            @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt         DateTime          @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById       String?           @map("updated_by_id") @db.Uuid
+
+  reservations BedReservation[]
+  stays        BedStay[]
+
+  @@unique([admissionId], map: "transfer_one_live", where: raw("status <> 'DONE' AND status <> 'CANCELLED'"))
+  @@index([status, requestedAt])
+  @@map("transfer")
+}
+
+// Frozen. The vitals are kept here (the vitals table has no respiratory rate or pain and is OPD-shaped); flags are computed
+// when written against the in-force vital ranges. A correction is a new version_no with a reason.
+model NursingAssessment {
+  id                String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  admissionId       String    @map("admission_id") @db.Uuid
+  admission         Admission @relation(fields: [admissionId], references: [id])
+  versionNo         Int       @map("version_no")
+  correctionReason  String?   @map("correction_reason") @db.VarChar(300)
+  temperatureTenths Int?      @map("temperature_tenths")
+  pulse             Int?
+  bpSystolic        Int?      @map("bp_systolic")
+  bpDiastolic       Int?      @map("bp_diastolic")
+  respiratoryRate   Int?      @map("respiratory_rate")
+  spo2              Int?
+  pain              Int?
+  flags             Json      @default("{}")
+  consciousness     String    @db.VarChar(12)
+  mobility          String    @db.VarChar(12)
+  fallRisk          String    @map("fall_risk") @db.VarChar(4)
+  pressureRisk      String    @map("pressure_risk") @db.VarChar(4)
+  diet              String    @db.VarChar(12)
+  dietNote          String?   @map("diet_note") @db.VarChar(200)
+  belongings        String?   @db.VarChar(300)
+  identityChecked   Boolean   @map("identity_checked")
+  allergiesReviewed Boolean   @map("allergies_reviewed")
+  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById       String    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt         DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById       String?   @map("updated_by_id") @db.Uuid
+
+  @@unique([admissionId, versionNo])
+  @@map("nursing_assessment")
+}
+
+// Ward care (slice 19, W2): a doctor's round note, written and signed in one step, insert-only. A note counts as the patient
+// being seen on the hospital date of first_signed_at. Its versions (an amendment by the author, with a reason) are rows of
+// IpRoundNoteVersion; nothing is ever updated. Rules in SQL (migration ward_care_rounds), HIS27.
+model IpRoundNote {
+  id            String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  admissionId   String    @map("admission_id") @db.Uuid
+  admission     Admission @relation(fields: [admissionId], references: [id])
+  encounterId   String    @map("encounter_id") @db.Uuid
+  encounter     Encounter @relation(fields: [encounterId], references: [id])
+  patientId     String    @map("patient_id") @db.Uuid
+  patient       Patient   @relation(fields: [patientId], references: [id])
+  authorStaffId String    @map("author_staff_id") @db.Uuid
+  author        Staff     @relation(fields: [authorStaffId], references: [id])
+  firstSignedAt DateTime  @default(now()) @map("first_signed_at") @db.Timestamptz(6)
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?   @map("updated_by_id") @db.Uuid
+
+  versions IpRoundNoteVersion[]
+
+  @@index([admissionId, firstSignedAt])
+  @@index([patientId])
+  @@map("ip_round_note")
+}
+
+// Insert-only: version 1 is the note as first signed; each later version is the author's amendment with its reason.
+model IpRoundNoteVersion {
+  id              String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  noteId          String      @map("note_id") @db.Uuid
+  note            IpRoundNote @relation(fields: [noteId], references: [id])
+  versionNo       Int         @map("version_no")
+  findings        String?     @db.VarChar(4000)
+  assessment      String      @db.VarChar(2000)
+  plan            String      @db.VarChar(2000)
+  signedAt        DateTime    @default(now()) @map("signed_at") @db.Timestamptz(6)
+  signedByStaffId String      @map("signed_by_staff_id") @db.Uuid
+  signedBy        Staff       @relation(fields: [signedByStaffId], references: [id])
+  amendmentReason String?     @map("amendment_reason") @db.VarChar(200)
+  createdAt       DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById     String      @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt       DateTime    @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById     String?     @map("updated_by_id") @db.Uuid
+
+  @@unique([noteId, versionNo])
+  @@map("ip_round_note_version")
+}
+
+// Insert-only: the first print (FIRST) and each reprint with a reason.
+model WristbandPrint {
+  id          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  admissionId String    @map("admission_id") @db.Uuid
+  admission   Admission @relation(fields: [admissionId], references: [id])
+  kind        String    @db.VarChar(8)
+  reason      String?   @db.VarChar(200)
+  printedAt   DateTime  @default(now()) @map("printed_at") @db.Timestamptz(6)
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?   @map("updated_by_id") @db.Uuid
+
+  @@unique([admissionId], map: "wristband_print_one_first", where: raw("(kind)::text = 'FIRST'::text"))
+  @@index([admissionId])
+  @@map("wristband_print")
+}
+
+// The subject of the approval kind inpatient.deposit_waiver (registered by billing's builder). amount_paise is the shortfall
+// at proposal. Frozen but for the status, which follows the approval request.
+model DepositWaiver {
+  id           String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  admissionId  String              @map("admission_id") @db.Uuid
+  admission    Admission           @relation(fields: [admissionId], references: [id])
+  bedClassId   String              @map("bed_class_id") @db.Uuid // the bed class and its minimum when the waiver was asked for (the approver signs them)
+  bedClass     BedClass            @relation(fields: [bedClassId], references: [id])
+  minimumPaise BigInt              @map("minimum_paise")
+  amountPaise  BigInt              @map("amount_paise") // the shortfall at that time
+  reason       String              @db.VarChar(300)
+  status       DepositWaiverStatus @default(PENDING)
+  version      Int                 @default(0)
+  createdAt    DateTime            @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById  String              @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt    DateTime            @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById  String?             @map("updated_by_id") @db.Uuid
+
+  @@unique([admissionId], map: "deposit_waiver_one_live", where: raw("status <> 'REJECTED' AND status <> 'WITHDRAWN'"))
+  @@map("deposit_waiver")
+}
+
+/// When a bed class's room service changed, from and to (written by a trigger; the census reads a class's service as of its instant).
+model BedClassServiceEvent {
+  id            String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  bedClassId    String          @map("bed_class_id") @db.Uuid
+  bedClass      BedClass        @relation(fields: [bedClassId], references: [id])
+  fromServiceId String          @map("from_service_id") @db.Uuid
+  fromService   BillableService @relation("BedClassServiceEventFrom", fields: [fromServiceId], references: [id])
+  toServiceId   String          @map("to_service_id") @db.Uuid
+  toService     BillableService @relation("BedClassServiceEventTo", fields: [toServiceId], references: [id])
+  at            DateTime        @default(now()) @db.Timestamptz(6)
+  createdAt     DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String          @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime        @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?         @map("updated_by_id") @db.Uuid
+
+  @@index([bedClassId, at])
+  @@map("bed_class_service_event")
+}
+
+/// When a bed was switched on or off (written by a trigger; the census counts the beds that were active at its instant).
+model BedActiveEvent {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  bedId       String   @map("bed_id") @db.Uuid
+  bed         Bed      @relation(fields: [bedId], references: [id])
+  fromActive  Boolean  @map("from_active")
+  toActive    Boolean  @map("to_active")
+  at          DateTime @default(now()) @db.Timestamptz(6)
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?  @map("updated_by_id") @db.Uuid
+
+  @@index([bedId, at])
+  @@map("bed_active_event")
+}
+
+// Ward care (slice 19, W5): the early-warning scale as a versioned master. Version 1 (PROVISIONAL, a NEWS2-based default) is seeded by
+// the base seed; a later masters slice adds proposing and approving a new version. Never edited: a new version supersedes.
+model EwsScaleVersion {
+  id             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  version        Int      @unique
+  status         String   @db.VarChar(12)
+  effectiveFrom  DateTime @map("effective_from") @db.Date
+  name           String   @db.VarChar(80)
+  note           String?  @db.VarChar(500)
+  mediumFrom     Int      @map("medium_from")
+  highFrom       Int      @map("high_from")
+  singlePoints   Int      @map("single_parameter_points")
+  intervalZero   Int      @map("interval_zero_min")
+  intervalLow    Int      @map("interval_low_min")
+  intervalLowMed Int      @map("interval_low_medium_min")
+  intervalMedium Int      @map("interval_medium_min")
+  intervalHigh   Int      @map("interval_high_min")
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById    String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt      DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById    String?  @map("updated_by_id") @db.Uuid
+
+  bands        EwsScaleBand[]
+  observations IpObservation[]
+
+  @@map("ews_scale_version")
+}
+
+// One band of one parameter: low and high inclusive in the stored units (null: no limit), the points it scores.
+model EwsScaleBand {
+  id          String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  versionId   String          @map("version_id") @db.Uuid
+  scale       EwsScaleVersion @relation(fields: [versionId], references: [id])
+  parameter   String          @db.VarChar(20)
+  low         Int?
+  high        Int?
+  points      Int
+  createdAt   DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String          @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime        @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?         @map("updated_by_id") @db.Uuid
+
+  @@index([versionId, parameter])
+  @@map("ews_scale_band")
+}
+
+// Ward care (slice 19, W4): a nurse's observations. The score is computed by the server and stored with the scale version, the points of
+// each parameter, the total, the highest single parameter and the band. Rows never change except entering one in error (HIS27).
+model IpObservation {
+  id                String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  admissionId       String          @map("admission_id") @db.Uuid
+  admission         Admission       @relation(fields: [admissionId], references: [id])
+  encounterId       String          @map("encounter_id") @db.Uuid
+  encounter         Encounter       @relation(fields: [encounterId], references: [id])
+  patientId         String          @map("patient_id") @db.Uuid
+  patient           Patient         @relation(fields: [patientId], references: [id])
+  observedAt        DateTime        @map("observed_at") @db.Timestamptz(6)
+  recordedAt        DateTime        @default(now()) @map("recorded_at") @db.Timestamptz(6)
+  recordedByStaffId String          @map("recorded_by_staff_id") @db.Uuid
+  recordedBy        Staff           @relation("IpObservationRecorder", fields: [recordedByStaffId], references: [id])
+  respiratoryRate   Int?            @map("respiratory_rate")
+  spo2              Int?
+  onOxygen          Boolean?        @map("on_oxygen")
+  systolicBp        Int?            @map("systolic_bp")
+  diastolicBp       Int?            @map("diastolic_bp")
+  pulse             Int?
+  temperatureTenths Int?            @map("temperature_tenths")
+  consciousness     String?         @db.VarChar(16)
+  painScore         Int?            @map("pain_score")
+  note              String?         @db.VarChar(500)
+  scaleVersionId    String          @map("scale_version_id") @db.Uuid
+  scaleVersion      EwsScaleVersion @relation(fields: [scaleVersionId], references: [id])
+  scoreCalculated   Boolean         @map("score_calculated")
+  points            Json?
+  totalPoints       Int?            @map("total_points")
+  highestSingle     Int?            @map("highest_single_points")
+  band              String?         @db.VarChar(12)
+  status            String          @default("ACTIVE") @db.VarChar(16)
+  errorReason       String?         @map("error_reason") @db.VarChar(200)
+  errorAt           DateTime?       @map("error_at") @db.Timestamptz(6)
+  errorByStaffId    String?         @map("error_by_staff_id") @db.Uuid
+  errorBy           Staff?          @relation("IpObservationError", fields: [errorByStaffId], references: [id])
+  icuEntry          Boolean         @default(false) @map("icu_entry")
+  version           Int             @default(0)
+  createdAt         DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById       String          @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt         DateTime        @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById       String?         @map("updated_by_id") @db.Uuid
+
+  review IpEwsReview?
+  icu    IpIcuObservation?
+
+  @@index([admissionId, observedAt])
+  @@index([patientId])
+  @@map("ip_observation")
+}
+
+// A doctor's recorded review of a MEDIUM or HIGH observation; one per observation. Insert-only.
+model IpEwsReview {
+  id                String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  observationId     String        @unique @map("observation_id") @db.Uuid
+  observation       IpObservation @relation(fields: [observationId], references: [id])
+  admissionId       String        @map("admission_id") @db.Uuid
+  admission         Admission     @relation(fields: [admissionId], references: [id])
+  reviewedAt        DateTime      @default(now()) @map("reviewed_at") @db.Timestamptz(6)
+  reviewedByStaffId String        @map("reviewed_by_staff_id") @db.Uuid
+  reviewedBy        Staff         @relation(fields: [reviewedByStaffId], references: [id])
+  note              String        @db.VarChar(500)
+  createdAt         DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById       String        @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt         DateTime      @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById       String?       @map("updated_by_id") @db.Uuid
+
+  @@index([admissionId])
+  @@map("ip_ews_review")
+}
+
+// Ward care (slice 19, W7): intake and output.
+model IpFluidEntry {
+  id                String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  admissionId       String    @map("admission_id") @db.Uuid
+  admission         Admission @relation(fields: [admissionId], references: [id])
+  encounterId       String    @map("encounter_id") @db.Uuid
+  encounter         Encounter @relation(fields: [encounterId], references: [id])
+  patientId         String    @map("patient_id") @db.Uuid
+  patient           Patient   @relation(fields: [patientId], references: [id])
+  observedAt        DateTime  @map("observed_at") @db.Timestamptz(6)
+  recordedAt        DateTime  @default(now()) @map("recorded_at") @db.Timestamptz(6)
+  recordedByStaffId String    @map("recorded_by_staff_id") @db.Uuid
+  recordedBy        Staff     @relation("IpFluidRecorder", fields: [recordedByStaffId], references: [id])
+  direction         String    @db.VarChar(3)
+  route             String    @db.VarChar(12)
+  volumeMl          Int       @map("volume_ml")
+  note              String?   @db.VarChar(200)
+  status            String    @default("ACTIVE") @db.VarChar(16)
+  errorReason       String?   @map("error_reason") @db.VarChar(200)
+  errorAt           DateTime? @map("error_at") @db.Timestamptz(6)
+  errorByStaffId    String?   @map("error_by_staff_id") @db.Uuid
+  errorBy           Staff?    @relation("IpFluidError", fields: [errorByStaffId], references: [id])
+  version           Int       @default(0)
+  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById       String    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt         DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById       String?   @map("updated_by_id") @db.Uuid
+
+  @@index([admissionId, observedAt])
+  @@index([patientId])
+  @@map("ip_fluid_entry")
+}
+
+// Ward care (slice 19, W8): a fall or pressure-sore reassessment on the ward. The admission's nursing assessment (slice 16) is the first of each kind.
+model IpRiskAssessment {
+  id                String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  admissionId       String    @map("admission_id") @db.Uuid
+  admission         Admission @relation(fields: [admissionId], references: [id])
+  encounterId       String    @map("encounter_id") @db.Uuid
+  encounter         Encounter @relation(fields: [encounterId], references: [id])
+  patientId         String    @map("patient_id") @db.Uuid
+  patient           Patient   @relation(fields: [patientId], references: [id])
+  kind              String    @db.VarChar(8)
+  level             String    @db.VarChar(4)
+  score             Int?
+  note              String?   @db.VarChar(500)
+  assessedAt        DateTime  @default(now()) @map("assessed_at") @db.Timestamptz(6)
+  assessedByStaffId String    @map("assessed_by_staff_id") @db.Uuid
+  assessedBy        Staff     @relation("IpRiskAssessor", fields: [assessedByStaffId], references: [id])
+  status            String    @default("ACTIVE") @db.VarChar(16)
+  errorReason       String?   @map("error_reason") @db.VarChar(200)
+  errorAt           DateTime? @map("error_at") @db.Timestamptz(6)
+  errorByStaffId    String?   @map("error_by_staff_id") @db.Uuid
+  errorBy           Staff?    @relation("IpRiskError", fields: [errorByStaffId], references: [id])
+  version           Int       @default(0)
+  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById       String    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt         DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById       String?   @map("updated_by_id") @db.Uuid
+
+  @@index([admissionId, kind, assessedAt])
+  @@index([patientId])
+  @@map("ip_risk_assessment")
+}
+
+// ---- Medication loop (Phase 2 slice 20, docs/decisions/0024-medication-loop.md)
+enum IpMedOrderStatus {
+  PENDING_VERIFY
+  AWAITING_SECOND_CHECK
+  VERIFIED
+  REJECTED
+  STOPPED
+
+  @@map("ip_med_order_status")
+}
+
+// The dose times of each frequency (hospital time), owner-seeded and read-only to his_app. The SQL slot function ip_med_slots and the
+// shared JS rule (medication-rules.js) both read these times. SOS and STAT have none.
+model IpMedFrequencyTime {
+  id          String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  frequency   OpdFrequency
+  timeOfDay   DateTime     @map("time_of_day") @db.Time(0)
+  createdAt   DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String       @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime     @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?      @map("updated_by_id") @db.Uuid
+
+  @@unique([frequency, timeOfDay])
+  @@map("ip_med_frequency_time")
+}
+
+// A medicine order for an admitted patient (IC3). Signed on save and frozen: only the status, the verification, rejection and stop
+// columns and the version ever change (column grants and ip_med_order_guard, HIS28). dose_unit comes from the item; stop_at is
+// start_at + days (null for STAT); a stored active status past stop_at is shown COMPLETED (computed).
+model IpMedOrder {
+  id                     String             @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  admissionId            String             @map("admission_id") @db.Uuid
+  admission              Admission          @relation(fields: [admissionId], references: [id])
+  encounterId            String             @map("encounter_id") @db.Uuid
+  encounter              Encounter          @relation(fields: [encounterId], references: [id])
+  patientId              String             @map("patient_id") @db.Uuid
+  patient                Patient            @relation(fields: [patientId], references: [id])
+  orderedByStaffId       String             @map("ordered_by_staff_id") @db.Uuid
+  orderedBy              Staff              @relation("IpMedOrderOrderer", fields: [orderedByStaffId], references: [id])
+  orderedAt              DateTime           @default(now()) @map("ordered_at") @db.Timestamptz(6)
+  itemId                 String             @map("item_id") @db.Uuid
+  item                   DrugItem           @relation(fields: [itemId], references: [id])
+  genericId              String             @map("generic_id") @db.Uuid
+  generic                DrugGeneric        @relation(fields: [genericId], references: [id])
+  highAlert              Boolean            @map("high_alert") // the generic's flag when ordered (the guard checks it)
+  dose                   Decimal            @db.Decimal(10, 3)
+  doseUnit               PharmacyDoseUnit   @map("dose_unit")
+  route                  PharmacyRoute
+  frequency              OpdFrequency
+  startAt                DateTime           @map("start_at") @db.Timestamptz(6)
+  days                   Int?
+  stopAt                 DateTime?          @map("stop_at") @db.Timestamptz(6)
+  firstDoseNow           Boolean            @default(false) @map("first_dose_now")
+  indication             String?            @db.VarChar(120)
+  minIntervalHours       Int?               @map("min_interval_hours")
+  instructions           String?            @db.VarChar(200)
+  allergyCheck           OpdAllergyCheck    @map("allergy_check")
+  allergyOverrideReason  String?            @map("allergy_override_reason") @db.VarChar(200)
+  doseCheck              OpdDoseCheck       @map("dose_check")
+  doseRuleId             String?            @map("dose_rule_id") @db.Uuid
+  doseRule               DoseRule?          @relation(fields: [doseRuleId], references: [id])
+  doseOverrideReason     String?            @map("dose_override_reason") @db.VarChar(200)
+  interactionSetId       String             @map("interaction_set_id") @db.Uuid
+  interactionSet         DrugInteractionSet @relation(fields: [interactionSetId], references: [id])
+  replacesOrderId        String?            @unique @map("replaces_order_id") @db.Uuid
+  replaces               IpMedOrder?        @relation("IpMedOrderChange", fields: [replacesOrderId], references: [id])
+  replacedBy             IpMedOrder?        @relation("IpMedOrderChange")
+  status                 IpMedOrderStatus   @default(PENDING_VERIFY)
+  verifiedByStaffId      String?            @map("verified_by_staff_id") @db.Uuid
+  verifiedBy             Staff?             @relation("IpMedOrderVerifier", fields: [verifiedByStaffId], references: [id])
+  verifiedAt             DateTime?          @map("verified_at") @db.Timestamptz(6)
+  secondCheckedByStaffId String?            @map("second_checked_by_staff_id") @db.Uuid
+  secondCheckedBy        Staff?             @relation("IpMedOrderSecondCheck", fields: [secondCheckedByStaffId], references: [id])
+  secondCheckedAt        DateTime?          @map("second_checked_at") @db.Timestamptz(6)
+  rejectedByStaffId      String?            @map("rejected_by_staff_id") @db.Uuid
+  rejectedBy             Staff?             @relation("IpMedOrderRejecter", fields: [rejectedByStaffId], references: [id])
+  rejectedAt             DateTime?          @map("rejected_at") @db.Timestamptz(6)
+  rejectionReason        String?            @map("rejection_reason") @db.VarChar(200)
+  stoppedByStaffId       String?            @map("stopped_by_staff_id") @db.Uuid
+  stoppedBy              Staff?             @relation("IpMedOrderStopper", fields: [stoppedByStaffId], references: [id])
+  stoppedAt              DateTime?          @map("stopped_at") @db.Timestamptz(6)
+  stopReason             String?            @map("stop_reason") @db.VarChar(200)
+  version                Int                @default(0)
+  createdAt              DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById            String             @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt              DateTime           @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById            String?            @map("updated_by_id") @db.Uuid
+
+  findings        IpMedOrderInteraction[] @relation("IpMedOrderFindings")
+  findingsOther   IpMedOrderInteraction[] @relation("IpMedOrderFindingsOther")
+  dispenseLines   IpDispenseLine[]
+  administrations IpMedAdministration[]
+
+  // One active regular or SOS order of a generic per admission (MD4); a one-off STAT is allowed beside it.
+  @@unique([admissionId, genericId], map: "ip_med_order_one_active", where: raw("((status = ANY (ARRAY['PENDING_VERIFY'::ip_med_order_status, 'AWAITING_SECOND_CHECK'::ip_med_order_status, 'VERIFIED'::ip_med_order_status])) AND (frequency <> 'STAT'::opd_frequency))"))
+  @@index([admissionId, status])
+  @@index([patientId])
+  @@index([itemId])
+  @@index([genericId])
+  @@map("ip_med_order")
+}
+
+// What the interaction check found for an order, with the override reason a MAJOR one needs. Insert-only.
+model IpMedOrderInteraction {
+  id             String                  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orderId        String                  @map("order_id") @db.Uuid
+  order          IpMedOrder              @relation("IpMedOrderFindings", fields: [orderId], references: [id])
+  otherOrderId   String                  @map("other_order_id") @db.Uuid
+  otherOrder     IpMedOrder              @relation("IpMedOrderFindingsOther", fields: [otherOrderId], references: [id])
+  interactionId  String                  @map("interaction_id") @db.Uuid
+  interaction    DrugInteraction         @relation(fields: [interactionId], references: [id])
+  severity       DrugInteractionSeverity
+  overrideReason String?                 @map("override_reason") @db.VarChar(200)
+  createdAt      DateTime                @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById    String                  @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt      DateTime                @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById    String?                 @map("updated_by_id") @db.Uuid
+
+  @@unique([orderId, otherOrderId, interactionId])
+  @@index([otherOrderId])
+  @@index([interactionId])
+  @@map("ip_med_order_interaction")
+}
+
+enum IpMedOutcome {
+  GIVEN
+  HELD
+  REFUSED
+  MISSED
+
+  @@map("ip_med_outcome")
+}
+
+// One charted dose (the MAR, slice 20 M7): given, held, refused, or a missed dose closed with a reason. Written by a nurse of the ward;
+// frozen but for entered-in-error. One record per slot of an order that is not entered in error.
+model IpMedAdministration {
+  id                 String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orderId            String          @map("order_id") @db.Uuid
+  order              IpMedOrder      @relation(fields: [orderId], references: [id])
+  admissionId        String          @map("admission_id") @db.Uuid
+  admission          Admission       @relation(fields: [admissionId], references: [id])
+  encounterId        String          @map("encounter_id") @db.Uuid
+  encounter          Encounter       @relation(fields: [encounterId], references: [id])
+  patientId          String          @map("patient_id") @db.Uuid
+  patient            Patient         @relation(fields: [patientId], references: [id])
+  scheduledFor       DateTime?       @map("scheduled_for") @db.Timestamptz(6)
+  outcome            IpMedOutcome
+  administeredAt     DateTime        @map("administered_at") @db.Timestamptz(6)
+  recordedAt         DateTime        @default(now()) @map("recorded_at") @db.Timestamptz(6)
+  recordedByStaffId  String          @map("recorded_by_staff_id") @db.Uuid
+  recordedBy         Staff           @relation("IpMedAdminRecorder", fields: [recordedByStaffId], references: [id])
+  lineId             String?         @map("line_id") @db.Uuid
+  line               IpDispenseLine? @relation(fields: [lineId], references: [id])
+  doseMilli          Int?            @map("dose_milli")
+  wristbandCode      String?         @map("wristband_code") @db.VarChar(40)
+  labelCode          String?         @map("label_code") @db.VarChar(40)
+  wristbandMatched   Boolean?        @map("wristband_matched")
+  labelMatched       Boolean?        @map("label_matched")
+  scanOverrideReason String?         @map("scan_override_reason") @db.VarChar(24)
+  scanOverrideNote   String?         @map("scan_override_note") @db.VarChar(200)
+  timingReason       String?         @map("timing_reason") @db.VarChar(12)
+  timingNote         String?         @map("timing_note") @db.VarChar(200)
+  heldReason         String?         @map("held_reason") @db.VarChar(24)
+  note               String?         @db.VarChar(200)
+  status             String          @default("ACTIVE") @db.VarChar(16)
+  errorReason        String?         @map("error_reason") @db.VarChar(200)
+  errorAt            DateTime?       @map("error_at") @db.Timestamptz(6)
+  errorByStaffId     String?         @map("error_by_staff_id") @db.Uuid
+  errorBy            Staff?          @relation("IpMedAdminError", fields: [errorByStaffId], references: [id])
+  version            Int             @default(0)
+  createdAt          DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById        String          @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt          DateTime        @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById        String?         @map("updated_by_id") @db.Uuid
+
+  // One record per slot (a record entered in error frees the slot).
+  @@unique([orderId, scheduledFor], map: "ip_med_administration_one_per_slot", where: raw("((status)::text = 'ACTIVE'::text) AND (scheduled_for IS NOT NULL)"))
+  @@index([admissionId, administeredAt])
+  @@index([orderId, administeredAt])
+  @@index([patientId])
+  @@index([lineId])
+  @@map("ip_med_administration")
+}
+
+// Nursing handover (slice 21, H3): one handover per ward or ICU unit and shift (the outgoing shift's), with a note per patient in a bed.
+// DRAFT -> SUBMITTED -> ACCEPTED | CLOSED (or DRAFT -> CLOSED). The guards (HIS29) freeze the notes once it is not a draft, keep addenda
+// append-only and keep the accepter apart from the submitter and every writer of a note.
+model IpHandover {
+  id                 String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  unitId             String    @map("unit_id") @db.Uuid
+  unit               Unit      @relation(fields: [unitId], references: [id])
+  shiftDate          DateTime  @map("shift_date") @db.Date // the hospital date the shift starts on
+  shift              String    @db.VarChar(8) // MORNING, EVENING or NIGHT: the outgoing shift
+  status             String    @default("DRAFT") @db.VarChar(10)
+  submittedAt        DateTime? @map("submitted_at") @db.Timestamptz(6)
+  submittedByStaffId String?   @map("submitted_by_staff_id") @db.Uuid
+  submittedBy        Staff?    @relation("IpHandoverSubmitter", fields: [submittedByStaffId], references: [id])
+  acceptedAt         DateTime? @map("accepted_at") @db.Timestamptz(6)
+  acceptedByStaffId  String?   @map("accepted_by_staff_id") @db.Uuid
+  acceptedBy         Staff?    @relation("IpHandoverAccepter", fields: [acceptedByStaffId], references: [id])
+  acceptComment      String?   @map("accept_comment") @db.VarChar(300)
+  closedAt           DateTime? @map("closed_at") @db.Timestamptz(6)
+  closedByStaffId    String?   @map("closed_by_staff_id") @db.Uuid
+  closedBy           Staff?    @relation("IpHandoverCloser", fields: [closedByStaffId], references: [id])
+  closeReason        String?   @map("close_reason") @db.VarChar(300)
+  version            Int       @default(0)
+  createdAt          DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById        String    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt          DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById        String?   @map("updated_by_id") @db.Uuid
+
+  notes IpHandoverNote[]
+
+  @@unique([unitId, shiftDate, shift], map: "ip_handover_one_per_unit_shift")
+  @@index([shiftDate])
+  @@map("ip_handover")
+}
+
+// One patient's SBAR note of a handover. Written by any ward nurse of the unit while the handover is a DRAFT (each save moves the last author and
+// adds to author_staff_ids, the people who ever wrote on it: the accepter may not be one). The frozen facts are filled once, at submission.
+model IpHandoverNote {
+  id               String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  handoverId       String     @map("handover_id") @db.Uuid
+  handover         IpHandover @relation(fields: [handoverId], references: [id])
+  admissionId      String     @map("admission_id") @db.Uuid
+  admission        Admission  @relation(fields: [admissionId], references: [id])
+  patientId        String     @map("patient_id") @db.Uuid
+  patient          Patient    @relation(fields: [patientId], references: [id])
+  situation        String     @db.VarChar(500)
+  background       String?    @db.VarChar(500)
+  assessment       String?    @db.VarChar(500)
+  recommendation   String?    @db.VarChar(500)
+  writtenByStaffId String     @map("written_by_staff_id") @db.Uuid
+  writtenBy        Staff      @relation("IpHandoverNoteWriter", fields: [writtenByStaffId], references: [id])
+  writtenAt        DateTime   @default(now()) @map("written_at") @db.Timestamptz(6)
+  authorStaffIds   String[]   @map("author_staff_ids") @db.Uuid
+  ewsScore         Int?       @map("ews_score")
+  ewsBand          String?    @map("ews_band") @db.VarChar(12)
+  missedDoses      Int?       @map("missed_doses")
+  dietSummary      String?    @map("diet_summary") @db.VarChar(200)
+  inWardAtSubmit   Boolean?   @map("in_ward_at_submit")
+  version          Int        @default(0)
+  createdAt        DateTime   @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById      String     @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt        DateTime   @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById      String?    @map("updated_by_id") @db.Uuid
+
+  addenda IpHandoverAddendum[]
+
+  @@unique([handoverId, admissionId], map: "ip_handover_note_one_per_patient")
+  @@index([admissionId])
+  @@index([patientId])
+  @@map("ip_handover_note")
+}
+
+// An addendum to a submitted note: append-only.
+model IpHandoverAddendum {
+  id               String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  noteId           String         @map("note_id") @db.Uuid
+  note             IpHandoverNote @relation(fields: [noteId], references: [id])
+  text             String         @db.VarChar(500)
+  writtenByStaffId String         @map("written_by_staff_id") @db.Uuid
+  writtenBy        Staff          @relation("IpHandoverAddendumWriter", fields: [writtenByStaffId], references: [id])
+  writtenAt        DateTime       @default(now()) @map("written_at") @db.Timestamptz(6)
+  createdAt        DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById      String         @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt        DateTime       @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById      String?        @map("updated_by_id") @db.Uuid
+
+  @@index([noteId, writtenAt])
+  @@map("ip_handover_addendum")
+}
+
+// A diet order (slice 21, H6): the admission's diet for the kitchen. One ACTIVE order per admission; a change is a new order that replaces it (the old one
+// moves to SUPERSEDED and names its successor). Frozen once written, except that move (HIS29). Nil by mouth needs a reason and takes no modifiers.
+model IpDietOrder {
+  id               String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  admissionId      String       @map("admission_id") @db.Uuid
+  admission        Admission    @relation(fields: [admissionId], references: [id])
+  patientId        String       @map("patient_id") @db.Uuid
+  patient          Patient      @relation(fields: [patientId], references: [id])
+  dietType         String       @map("diet_type") @db.VarChar(16)
+  modifiers        String[]     @default([])
+  foodPreference   String?      @map("food_preference") @db.VarChar(8)
+  foodAllergies    String?      @map("food_allergies") @db.VarChar(200)
+  fluidLimitMl     Int?         @map("fluid_limit_ml")
+  energyKcal       Int?         @map("energy_kcal")
+  proteinG         Int?         @map("protein_g")
+  instructions     String?      @db.VarChar(300)
+  nbmReason        String?      @map("nbm_reason") @db.VarChar(100)
+  nbmUntil         DateTime?    @map("nbm_until") @db.Timestamptz(6)
+  status           String       @default("ACTIVE") @db.VarChar(10)
+  orderedAt        DateTime     @default(now()) @map("ordered_at") @db.Timestamptz(6)
+  orderedByStaffId String       @map("ordered_by_staff_id") @db.Uuid
+  orderedBy        Staff        @relation("IpDietOrderOrderer", fields: [orderedByStaffId], references: [id])
+  orderedByRole    String       @map("ordered_by_role") @db.VarChar(12)
+  replacedById     String?      @unique @map("replaced_by_id") @db.Uuid
+  replacedBy       IpDietOrder? @relation("IpDietOrderReplacement", fields: [replacedById], references: [id])
+  replaces         IpDietOrder? @relation("IpDietOrderReplacement")
+  supersededAt     DateTime?    @map("superseded_at") @db.Timestamptz(6)
+  version          Int          @default(0)
+  createdAt        DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById      String       @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt        DateTime     @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById      String?      @map("updated_by_id") @db.Uuid
+
+  @@unique([admissionId], map: "ip_diet_order_one_active", where: raw("(status)::text = 'ACTIVE'::text"))
+  @@index([admissionId, orderedAt])
+  @@index([patientId])
+  @@map("ip_diet_order")
+}
+
+// The kitchen's "Mark changes seen" (slice 21, H10): append-only. One kitchen for the hospital; orders written after the greatest seen_up_to (the asOf of the list the kitchen saw) show as New.
+model IpKitchenAck {
+  id             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  ackedAt        DateTime @default(now()) @map("acked_at") @db.Timestamptz(6)
+  seenUpTo       DateTime @map("seen_up_to") @db.Timestamptz(6)
+  ackedByStaffId String   @map("acked_by_staff_id") @db.Uuid
+  ackedBy        Staff    @relation("IpKitchenAcker", fields: [ackedByStaffId], references: [id])
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById    String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt      DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById    String?  @map("updated_by_id") @db.Uuid
+
+  @@index([ackedAt])
+  @@index([seenUpTo])
+  @@map("ip_kitchen_ack")
+}
+
+// ICU (slice 23, I2): the ICU part of an hourly entry. 1:1 with its ip_observation (same id), which holds the vitals, the early-warning score and
+// who entered it in error and why; written in the same transaction. MAP and the GCS total are computed (the guard checks them). Insert-only
+// except entering it in error with its observation.
+model IpIcuObservation {
+  id                   String        @id @db.Uuid
+  observation          IpObservation @relation(fields: [id], references: [id])
+  admissionId          String        @map("admission_id") @db.Uuid
+  admission            Admission     @relation(fields: [admissionId], references: [id])
+  patientId            String        @map("patient_id") @db.Uuid
+  patient              Patient       @relation(fields: [patientId], references: [id])
+  observedAt           DateTime      @map("observed_at") @db.Timestamptz(6)
+  meanArterialPressure Int?          @map("mean_arterial_pressure")
+  cvpCmH2o             Int?          @map("cvp_cmh2o")
+  gcsEye               Int?          @map("gcs_eye")
+  gcsVerbal            Int?          @map("gcs_verbal")
+  gcsVerbalT           Boolean       @default(false) @map("gcs_verbal_t")
+  gcsMotor             Int?          @map("gcs_motor")
+  gcsTotal             Int?          @map("gcs_total")
+  pupilLeftMm          Int?          @map("pupil_left_mm")
+  pupilLeftReaction    String?       @map("pupil_left_reaction") @db.VarChar(8)
+  pupilRightMm         Int?          @map("pupil_right_mm")
+  pupilRightReaction   String?       @map("pupil_right_reaction") @db.VarChar(8)
+  rass                 Int?
+  ventMode             String?       @map("vent_mode") @db.VarChar(8)
+  fio2                 Int?
+  peep                 Int?
+  setRate              Int?          @map("set_rate")
+  tidalVolumeMl        Int?          @map("tidal_volume_ml")
+  peakPressure         Int?          @map("peak_pressure")
+  glucoseMgDl          Int?          @map("glucose_mg_dl")
+  infusions            Json          @default("[]")
+  status               String        @default("ACTIVE") @db.VarChar(16)
+  version              Int           @default(0)
+  createdAt            DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById          String        @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt            DateTime      @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById          String?       @map("updated_by_id") @db.Uuid
+
+  @@index([admissionId, observedAt])
+  @@index([patientId])
+  @@map("ip_icu_observation")
+}
+
+// ICU (slice 23, I3): a ventilator, central line or urinary catheter episode of an admission. Rules in the API and the guard (HIS31); frozen
+// after removal except entering it in error; no DELETE.
+model IpDeviceEpisode {
+  id                String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  admissionId       String    @map("admission_id") @db.Uuid
+  admission         Admission @relation(fields: [admissionId], references: [id])
+  patientId         String    @map("patient_id") @db.Uuid
+  patient           Patient   @relation(fields: [patientId], references: [id])
+  kind              String    @db.VarChar(20)
+  detail            String    @db.VarChar(30)
+  side              String?   @db.VarChar(5)
+  insertedAt        DateTime  @map("inserted_at") @db.Timestamptz(6)
+  insertedWhere     String    @map("inserted_where") @db.VarChar(20)
+  insertedByStaffId String?   @map("inserted_by_staff_id") @db.Uuid
+  insertedBy        Staff?    @relation("DeviceInsertedBy", fields: [insertedByStaffId], references: [id])
+  recordedAt        DateTime  @default(now()) @map("recorded_at") @db.Timestamptz(6)
+  recordedByStaffId String    @map("recorded_by_staff_id") @db.Uuid
+  recordedBy        Staff     @relation("DeviceRecordedBy", fields: [recordedByStaffId], references: [id])
+  note              String?   @db.VarChar(200)
+  status            String    @default("IN_PLACE") @db.VarChar(16)
+  removedAt         DateTime? @map("removed_at") @db.Timestamptz(6)
+  removalReason     String?   @map("removal_reason") @db.VarChar(20)
+  removalReasonNote String?   @map("removal_reason_note") @db.VarChar(200)
+  removedByStaffId  String?   @map("removed_by_staff_id") @db.Uuid
+  removedBy         Staff?    @relation("DeviceRemovedBy", fields: [removedByStaffId], references: [id])
+  errorReason       String?   @map("error_reason") @db.VarChar(200)
+  errorAt           DateTime? @map("error_at") @db.Timestamptz(6)
+  errorByStaffId    String?   @map("error_by_staff_id") @db.Uuid
+  errorBy           Staff?    @relation("DeviceErrorBy", fields: [errorByStaffId], references: [id])
+  version           Int       @default(0)
+  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById       String    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt         DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById       String?   @map("updated_by_id") @db.Uuid
+
+  @@unique([admissionId, kind], map: "ip_device_episode_one_active", where: raw("((status)::text = 'IN_PLACE'::text) AND ((kind)::text = ANY ((ARRAY['VENTILATOR'::character varying, 'URINARY_CATHETER'::character varying])::text[]))"))
+  @@index([admissionId, insertedAt])
+  @@index([patientId])
+  @@map("ip_device_episode")
+}
+
+// ---- Planned discharge (Phase 2 slice 24, D2 to D4). The advice that the patient is fit to leave (one live per admission; a change of the
+// expected time stays on the row, a withdrawal ends it); the discharge summary in versions (a draft, then signed and frozen; an amendment is a new
+// version); the two clearances (nursing, pharmacy). Rows are written by the guards' rules (HIS32): by the admission's doctor, signer or nurse.
+model IpDischargeAdvice {
+  id                  String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  admissionId         String    @map("admission_id") @db.Uuid
+  admission           Admission @relation(fields: [admissionId], references: [id])
+  patientId           String    @map("patient_id") @db.Uuid
+  patient             Patient   @relation(fields: [patientId], references: [id])
+  status              String    @default("LIVE") @db.VarChar(10)
+  adviceAt            DateTime  @default(now()) @map("advice_at") @db.Timestamptz(6)
+  expectedDepartureAt DateTime  @map("expected_departure_at") @db.Timestamptz(6)
+  note                String?   @db.VarChar(300)
+  advisedByStaffId    String    @map("advised_by_staff_id") @db.Uuid
+  advisedBy           Staff     @relation("DischargeAdvisedBy", fields: [advisedByStaffId], references: [id])
+  changes             Json      @default("[]")
+  withdrawnAt         DateTime? @map("withdrawn_at") @db.Timestamptz(6)
+  withdrawnByStaffId  String?   @map("withdrawn_by_staff_id") @db.Uuid
+  withdrawnBy         Staff?    @relation("DischargeWithdrawnBy", fields: [withdrawnByStaffId], references: [id])
+  withdrawReason      String?   @map("withdraw_reason") @db.VarChar(300)
+  version             Int       @default(0)
+  createdAt           DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById         String    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt           DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById         String?   @map("updated_by_id") @db.Uuid
+
+  @@unique([admissionId], map: "ip_discharge_advice_one_live", where: raw("((status)::text = 'LIVE'::text)"))
+  @@index([admissionId, adviceAt])
+  @@index([patientId])
+  @@map("ip_discharge_advice")
+}
+
+model IpDischargeSummaryVersion {
+  id               String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  admissionId      String    @map("admission_id") @db.Uuid
+  admission        Admission @relation(fields: [admissionId], references: [id])
+  patientId        String    @map("patient_id") @db.Uuid
+  patient          Patient   @relation(fields: [patientId], references: [id])
+  versionNo        Int       @map("version_no")
+  status           String    @default("DRAFT") @db.VarChar(8)
+  sections         Json      @default("{}")
+  frozen           Json?
+  basedOnVersionNo Int?      @map("based_on_version_no")
+  amendmentReason  String?   @map("amendment_reason") @db.VarChar(300)
+  draftedByStaffId String    @map("drafted_by_staff_id") @db.Uuid
+  draftedBy        Staff     @relation("SummaryDraftedBy", fields: [draftedByStaffId], references: [id])
+  draftedAt        DateTime  @default(now()) @map("drafted_at") @db.Timestamptz(6)
+  signedByStaffId  String?   @map("signed_by_staff_id") @db.Uuid
+  signedBy         Staff?    @relation("SummarySignedBy", fields: [signedByStaffId], references: [id])
+  signedAt         DateTime? @map("signed_at") @db.Timestamptz(6)
+  version          Int       @default(0)
+  createdAt        DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById      String    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt        DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById      String?   @map("updated_by_id") @db.Uuid
+
+  @@unique([admissionId, versionNo])
+  @@unique([admissionId], map: "ip_discharge_summary_one_draft", where: raw("((status)::text = 'DRAFT'::text)"))
+  @@index([patientId])
+  @@map("ip_discharge_summary_version")
+}
+
+model IpDischargeClearance {
+  id                String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  admissionId       String    @map("admission_id") @db.Uuid
+  admission         Admission @relation(fields: [admissionId], references: [id])
+  patientId         String    @map("patient_id") @db.Uuid
+  patient           Patient   @relation(fields: [patientId], references: [id])
+  kind              String    @db.VarChar(10)
+  ticks             Json?
+  recordedByStaffId String    @map("recorded_by_staff_id") @db.Uuid
+  recordedBy        Staff     @relation("ClearanceRecordedBy", fields: [recordedByStaffId], references: [id])
+  recordedAt        DateTime  @default(now()) @map("recorded_at") @db.Timestamptz(6)
+  undoneAt          DateTime? @map("undone_at") @db.Timestamptz(6)
+  undoneByStaffId   String?   @map("undone_by_staff_id") @db.Uuid
+  undoneBy          Staff?    @relation("ClearanceUndoneBy", fields: [undoneByStaffId], references: [id])
+  undoReason        String?   @map("undo_reason") @db.VarChar(300)
+  version           Int       @default(0)
+  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById       String    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt         DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById       String?   @map("updated_by_id") @db.Uuid
+
+  @@unique([admissionId, kind], map: "ip_discharge_clearance_one_live", where: raw("(undone_at IS NULL)"))
+  @@index([admissionId])
+  @@index([patientId])
+  @@map("ip_discharge_clearance")
+}
+
+// Slice 24 (D8): the gate pass. VALID until the patient leaves (USED) or its final bill stops being current (VOID, written when a new pass is issued or the
+// departure finds it so; reads derive the void from the ledger). One VALID or USED pass per admission.
+model IpGatePass {
+  id              String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  number          String    @unique @db.VarChar(20) // GP-2627-000123
+  admissionId     String    @map("admission_id") @db.Uuid
+  admission       Admission @relation(fields: [admissionId], references: [id])
+  patientId       String    @map("patient_id") @db.Uuid
+  patient         Patient   @relation(fields: [patientId], references: [id])
+  finalBillId     String    @map("final_bill_id") @db.Uuid
+  finalBill       IpBill    @relation(fields: [finalBillId], references: [id])
+  status          String    @default("VALID") @db.VarChar(5) // VALID, VOID, USED
+  issuedByStaffId String    @map("issued_by_staff_id") @db.Uuid
+  issuedBy        Staff     @relation("GatePassIssuedBy", fields: [issuedByStaffId], references: [id])
+  issuedAt        DateTime  @default(now()) @map("issued_at") @db.Timestamptz(6)
+  usedAt          DateTime? @map("used_at") @db.Timestamptz(6)
+  usedByStaffId   String?   @map("used_by_staff_id") @db.Uuid
+  usedBy          Staff?    @relation("GatePassUsedBy", fields: [usedByStaffId], references: [id])
+  version         Int       @default(0)
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById     String    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt       DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById     String?   @map("updated_by_id") @db.Uuid
+
+  endRecord AdmissionEnd?
+
+  @@unique([admissionId], map: "ip_gate_pass_one_live", where: raw("(((status)::text = 'VALID'::text) OR ((status)::text = 'USED'::text))"))
+  @@index([admissionId])
+  @@index([patientId])
+  @@index([finalBillId])
+  @@map("ip_gate_pass")
+}
+
+enum AdmissionEndKind {
+  DISCHARGED
+  LAMA
+  DEATH
+  REFERRED
+  ABSCONDED
+
+  @@map("admission_end_kind")
+}
+
+// Slice 24 (D9): exactly one end record per ended admission. Only DISCHARGED is allowed now (a CHECK; the next slice lifts it).
+model AdmissionEnd {
+  id                String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  admissionId       String           @unique @map("admission_id") @db.Uuid
+  admission         Admission        @relation(fields: [admissionId], references: [id])
+  patientId         String           @map("patient_id") @db.Uuid
+  patient           Patient          @relation(fields: [patientId], references: [id])
+  kind              AdmissionEndKind
+  endedAt           DateTime         @default(now()) @map("ended_at") @db.Timestamptz(6)
+  gatePassId        String?          @unique @map("gate_pass_id") @db.Uuid
+  gatePass          IpGatePass?      @relation(fields: [gatePassId], references: [id])
+  endRecordId       String?          @unique @map("end_record_id") @db.Uuid // slice 25: LAMA, DEATH, REFERRED and ABSCONDED have an end record, not a gate pass
+  endRecord         IpEndRecord?     @relation(fields: [endRecordId], references: [id], onDelete: Restrict)
+  recordedByStaffId String           @map("recorded_by_staff_id") @db.Uuid
+  recordedBy        Staff            @relation("AdmissionEndRecordedBy", fields: [recordedByStaffId], references: [id])
+  createdAt         DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById       String           @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt         DateTime         @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById       String?          @map("updated_by_id") @db.Uuid
+
+  @@index([patientId])
+  @@map("admission_end")
+}

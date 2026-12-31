@@ -1,0 +1,50 @@
+// Attendance punches and the punch-file imports (slice 30, Hospital HR 4; decision 0034). The devices' export is imported as CSV text (the file itself is never kept);
+// a manual punch is made by hand with a reason. A punch is append-only: it is never changed or deleted. Everything Prisma cannot express (the guards, CHECKs, grants,
+// audit) is hand-written SQL in migration 20261226110000_attendance_punches.
+
+enum HrPunchSource {
+  DEVICE_FILE
+  MANUAL
+
+  @@map("hr_punch_source")
+}
+
+// One import of a punch file: the file's name, the counts, and the refused rows by line number and reason code (never the row's text). The file is not kept.
+model HrAttendanceImport {
+  id           String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  fileName     String   @map("file_name") @db.VarChar(120)
+  added        Int
+  alreadyThere Int      @map("already_there")
+  refused      Int
+  refusedRows  Json     @default("[]") @map("refused_rows") @db.JsonB
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById  String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt    DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById  String?  @map("updated_by_id") @db.Uuid
+
+  punches HrAttendancePunch[]
+
+  @@map("hr_attendance_import")
+}
+
+model HrAttendancePunch {
+  id           String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  staffId      String        @map("staff_id") @db.Uuid
+  staff        Staff         @relation(fields: [staffId], references: [id])
+  punchedAt    DateTime      @map("punched_at") @db.Timestamptz(6)
+  source       HrPunchSource
+  deviceCode   String        @default("") @map("device_code") @db.VarChar(32)
+  importId     String?       @map("import_id") @db.Uuid
+  import       HrAttendanceImport? @relation(fields: [importId], references: [id])
+  reason       String?       @db.VarChar(200) // a manual punch's reason: seen by whoever reads attendance marks, never in a log
+  recordedById String?       @map("recorded_by_id") @db.Uuid
+  createdAt    DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById  String        @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt    DateTime      @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById  String?       @map("updated_by_id") @db.Uuid
+
+  @@unique([staffId, punchedAt, deviceCode], map: "hr_attendance_punch_file_unique", where: raw("source = 'DEVICE_FILE'"))
+  @@index([staffId, punchedAt])
+  @@index([importId])
+  @@map("hr_attendance_punch")
+}

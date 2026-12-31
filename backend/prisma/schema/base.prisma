@@ -1,0 +1,16 @@
+// One schema file per module. Conventions every model follows:
+// - ids are random UUIDv4 from gen_random_uuid(): they reveal no order or time
+// - every field maps to a snake_case column; enum names start with their module
+// - createdById / updatedById / updatedAt are stamped by database triggers
+//   (migration platform_audit); code never sets them
+// - rules Prisma cannot express (triggers, grants, partitions, exclusion and
+//   CHECK constraints) live in hand-written SQL in the same migration
+
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["partialIndexes"]
+}
+
+datasource db {
+  provider = "postgresql"
+}

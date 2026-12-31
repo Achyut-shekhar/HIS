@@ -1,0 +1,92 @@
+// Staff exit and clearance (slice 31, Hospital HR 8; decision 0035). One exit per leaving, at most one OPEN per person (a partial unique index). The last working date sets the login's
+// access end (00:00 Asia/Kolkata of the next day, shared/src/exit-rules.js accessEndsAtFor); only the hr.staff_exit job (00:01) completes an exit and sets the staff record EXITED. The
+// exit's `note` is private to hr.exit.manage holders (his_report cannot read it). Clearance rows (one per item) are made with the exit. Hand-written SQL in migration
+// 20261227120000_staff_exit: the shapes, the guards (HIS40), audit, grants.
+
+enum HrExitKind {
+  RESIGNATION
+  RETIREMENT
+  TERMINATION
+  END_OF_CONTRACT
+  DEATH
+  OTHER
+
+  @@map("hr_exit_kind")
+}
+
+enum HrExitStatus {
+  OPEN
+  COMPLETED
+  WITHDRAWN
+
+  @@map("hr_exit_status")
+}
+
+enum HrClearanceItem {
+  DEPARTMENT
+  IT
+  STORES
+  ACCOUNTS
+  HR
+
+  @@map("hr_clearance_item")
+}
+
+enum HrClearanceOutcome {
+  CLEAR
+  DUES_NOTED
+
+  @@map("hr_clearance_outcome")
+}
+
+model HrStaffExit {
+  id              String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  staffId         String       @map("staff_id") @db.Uuid
+  staff           Staff        @relation(fields: [staffId], references: [id])
+  kind            HrExitKind
+  noticeGivenOn   DateTime     @map("notice_given_on") @db.Date
+  lastWorkingDate DateTime     @map("last_working_date") @db.Date
+  note            String?      @db.VarChar(500)
+  status          HrExitStatus @default(OPEN)
+  accessEndsAt    DateTime     @map("access_ends_at") @db.Timestamptz(6)
+  accessEndedAt   DateTime?    @map("access_ended_at") @db.Timestamptz(6)
+  endedNowReason  String?      @map("ended_now_reason") @db.VarChar(300)
+  changeReason    String?      @map("change_reason") @db.VarChar(300)
+  withdrawReason  String?      @map("withdraw_reason") @db.VarChar(300)
+  withdrawnAt     DateTime?    @map("withdrawn_at") @db.Timestamptz(6)
+  withdrawnById   String?      @map("withdrawn_by_id") @db.Uuid
+  version         Int          @default(0)
+  createdAt       DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById     String       @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt       DateTime     @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById     String?      @map("updated_by_id") @db.Uuid
+
+  clearance HrExitClearance[]
+
+  @@unique([staffId], map: "hr_staff_exit_one_open", where: raw("status = 'OPEN'::hr_exit_status"))
+  @@index([staffId])
+  @@index([status, lastWorkingDate])
+  @@map("hr_staff_exit")
+}
+
+model HrExitClearance {
+  id           String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  exitId       String              @map("exit_id") @db.Uuid
+  exit         HrStaffExit         @relation(fields: [exitId], references: [id])
+  item         HrClearanceItem
+  clearedAt    DateTime?           @map("cleared_at") @db.Timestamptz(6)
+  clearedById  String?             @map("cleared_by_id") @db.Uuid
+  outcome      HrClearanceOutcome?
+  note         String?             @db.VarChar(300)
+  reopenReason String?             @map("reopen_reason") @db.VarChar(300)
+  reopenedAt   DateTime?           @map("reopened_at") @db.Timestamptz(6)
+  reopenedById String?             @map("reopened_by_id") @db.Uuid
+  createdAt    DateTime            @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById  String              @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt    DateTime            @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById  String?             @map("updated_by_id") @db.Uuid
+
+  @@unique([exitId, item])
+  @@index([item, clearedAt])
+  @@map("hr_exit_clearance")
+}

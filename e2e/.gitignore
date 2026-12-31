@@ -1,0 +1,2 @@
+# Everything a run writes: the app build, server logs, traces, screenshots and the report.
+.output/

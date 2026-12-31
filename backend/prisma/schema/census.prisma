@@ -1,0 +1,125 @@
+// The midnight census (Phase 2 slice 17, spec W4, W5): one run per date and version, one line per bed stay open at the census instant,
+// and the day's counts per ward frozen. Frozen tables: a run is changed only while it is being taken (and, once SUCCEEDED, only its
+// superseded_by is set); lines and counts are insert-only. No patient_id column (the patient is reached through the admission), so no
+// PATIENT_MERGE_RULES entry. The bed-day charge of a line is a charge with source_type IPD_BED_DAY and source_id = the line.
+
+enum CensusRunStatus {
+  RUNNING
+  SUCCEEDED
+  FAILED
+
+  @@map("census_run_status")
+}
+
+enum CensusTrigger {
+  SCHEDULER
+  SWEEPER
+  PERSON
+
+  @@map("census_trigger")
+}
+
+// The census of census_date at version n. as_of is 00:00 Asia/Kolkata of the next day, the same for every version.
+model CensusRun {
+  id           String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  censusDate   DateTime        @map("census_date") @db.Date
+  version      Int
+  status       CensusRunStatus @default(RUNNING)
+  asOf         DateTime        @map("as_of") @db.Timestamptz(6)
+  startedAt    DateTime        @default(now()) @map("started_at") @db.Timestamptz(6)
+  heartbeatAt  DateTime        @default(now()) @map("heartbeat_at") @db.Timestamptz(6)
+  finishedAt   DateTime?       @map("finished_at") @db.Timestamptz(6)
+  triggeredBy  CensusTrigger   @map("triggered_by")
+  reason       String?         @db.VarChar(300)
+  errorCode    String?         @map("error_code") @db.VarChar(40)
+  supersededBy Int?            @map("superseded_by")
+  createdAt    DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById  String          @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt    DateTime        @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById  String?         @map("updated_by_id") @db.Uuid
+
+  lines        CensusLine[]
+  counts       CensusUnitCount[]
+  deviceCounts CensusDeviceCount[]
+
+  @@unique([censusDate, version], map: "census_run_date_version")
+  @@unique([censusDate], map: "census_run_one_running", where: raw("status = 'RUNNING'"))
+  @@map("census_run")
+}
+
+// One bed-day: the admission's stay that was open at the instant, with the bed, ward, class, room service and price list it was
+// charged under. carried_from_id: a superseding run reused an unchanged line (its charge is the original line's; always the
+// ORIGINAL line, never a chain).
+model CensusLine {
+  id            String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  runId         String          @map("run_id") @db.Uuid
+  run           CensusRun       @relation(fields: [runId], references: [id])
+  admissionId   String          @map("admission_id") @db.Uuid
+  admission     Admission       @relation(fields: [admissionId], references: [id])
+  bedStayId     String          @map("bed_stay_id") @db.Uuid
+  bedStay       BedStay         @relation(fields: [bedStayId], references: [id])
+  bedId         String          @map("bed_id") @db.Uuid
+  bed           Bed             @relation(fields: [bedId], references: [id])
+  unitId        String          @map("unit_id") @db.Uuid
+  unit          Unit            @relation(fields: [unitId], references: [id])
+  bedClassId    String          @map("bed_class_id") @db.Uuid
+  bedClass      BedClass        @relation(fields: [bedClassId], references: [id])
+  serviceId     String          @map("service_id") @db.Uuid
+  service       BillableService @relation(fields: [serviceId], references: [id])
+  priceListId   String          @map("price_list_id") @db.Uuid
+  priceList     PriceList       @relation(fields: [priceListId], references: [id])
+  carriedFromId String?         @map("carried_from_id") @db.Uuid
+  carriedFrom   CensusLine?     @relation("CensusCarried", fields: [carriedFromId], references: [id])
+  createdAt     DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String          @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime        @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?         @map("updated_by_id") @db.Uuid
+
+  carriedTo CensusLine[] @relation("CensusCarried")
+
+  @@unique([runId, admissionId], map: "census_line_run_admission")
+  @@index([admissionId])
+  @@index([carriedFromId])
+  @@index([bedStayId])
+  @@map("census_line")
+}
+
+// The day's counts frozen: beds by state as of the instant, per ward (inactive beds excluded).
+model CensusUnitCount {
+  id          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  runId       String    @map("run_id") @db.Uuid
+  run         CensusRun @relation(fields: [runId], references: [id])
+  unitId      String    @map("unit_id") @db.Uuid
+  unit        Unit      @relation(fields: [unitId], references: [id])
+  occupied    Int
+  vacantClean Int       @map("vacant_clean")
+  reserved    Int
+  toClean     Int       @map("to_clean")
+  cleaning    Int
+  blocked     Int
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?   @map("updated_by_id") @db.Uuid
+
+  @@unique([runId, unitId], map: "census_unit_count_run_unit")
+  @@map("census_unit_count")
+}
+
+model CensusDeviceCount {
+  id          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  runId       String    @map("run_id") @db.Uuid
+  run         CensusRun @relation(fields: [runId], references: [id])
+  unitId      String    @map("unit_id") @db.Uuid
+  unit        Unit      @relation(fields: [unitId], references: [id])
+  kind        String    @db.VarChar(20)
+  patients    Int
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?   @map("updated_by_id") @db.Uuid
+
+  @@unique([runId, unitId, kind], map: "census_device_count_run_unit_kind")
+  @@index([unitId])
+  @@map("census_device_count")
+}

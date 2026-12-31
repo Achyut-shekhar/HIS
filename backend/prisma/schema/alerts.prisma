@@ -1,0 +1,105 @@
+// The alert engine (Phase 2 slice 34, Quality and governance): platform tables, written in the transaction of the event that causes an alert (platform/alerts).
+// An alert names its recipients level by level; a job moves an unacknowledged one up a level. Rules in SQL (migration alerts): guards in HIS42.
+// A string column with a CHECK stands where the other slices use an enum, so a new alert kind needs no migration.
+
+model Alert {
+  id                    String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  kind                  String           @db.VarChar(40) // a key of ALERT_KINDS (shared/src/alert-rules.js)
+  severity              String           @db.VarChar(8) // CRITICAL, HIGH or NORMAL
+  sourceKind            String           @map("source_kind") @db.VarChar(40)
+  sourceId              String           @map("source_id") @db.Uuid
+  patientId             String?          @map("patient_id") @db.Uuid
+  patient               Patient?         @relation(fields: [patientId], references: [id])
+  unitId                String?          @map("unit_id") @db.Uuid
+  unit                  Unit?            @relation(fields: [unitId], references: [id])
+  departmentId          String?          @map("department_id") @db.Uuid
+  department            Department?      @relation(fields: [departmentId], references: [id])
+  namedStaffId          String?          @map("named_staff_id") @db.Uuid
+  namedStaff            Staff?           @relation("AlertNamed", fields: [namedStaffId], references: [id])
+  title                 String           @db.VarChar(200) // built by the raising module; no patient name
+  channel               String           @default("PORTAL") @db.VarChar(8)
+  raisedAt              DateTime         @map("raised_at") @db.Timestamptz(6)
+  level                 Int              @default(1)
+  levelStartedAt        DateTime         @map("level_started_at") @db.Timestamptz(6)
+  levelDueAt            DateTime?        @map("level_due_at") @db.Timestamptz(6) // null: the level has no deadline
+  status                String           @default("OPEN") @db.VarChar(12) // OPEN, ACKNOWLEDGED, SETTLED or CANCELLED
+  acknowledgedByStaffId String?          @map("acknowledged_by_staff_id") @db.Uuid
+  acknowledgedBy        Staff?           @relation("AlertAcknowledgedBy", fields: [acknowledgedByStaffId], references: [id])
+  acknowledgedAt        DateTime?        @map("acknowledged_at") @db.Timestamptz(6)
+  ackNote               String?          @map("ack_note") @db.VarChar(500)
+  settledAt             DateTime?        @map("settled_at") @db.Timestamptz(6)
+  settledReason         String?          @map("settled_reason") @db.VarChar(20) // SOURCE_CLOSED or SOURCE_WITHDRAWN
+  settingVersionId      String?          @map("setting_version_id") @db.Uuid // the acknowledgement time in force when the level started (null: the catalogue default)
+  settingVersion        AlertAckSetting? @relation(fields: [settingVersionId], references: [id])
+  version               Int              @default(0)
+  createdAt             DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById           String           @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt             DateTime         @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById           String?          @map("updated_by_id") @db.Uuid
+
+  recipients AlertRecipient[]
+  events     AlertEvent[]
+
+  @@unique([kind, sourceId], map: "alert_open_source_key", where: raw("((status)::text = 'OPEN'::text)")) // one open alert per kind and source
+  @@index([status, levelDueAt])
+  @@index([raisedAt])
+  @@index([kind, sourceId])
+  @@map("alert")
+}
+
+model AlertRecipient {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  alertId     String   @map("alert_id") @db.Uuid
+  alert       Alert    @relation(fields: [alertId], references: [id])
+  level       Int
+  staffId     String   @map("staff_id") @db.Uuid
+  staff       Staff    @relation("AlertRecipientStaff", fields: [staffId], references: [id])
+  addedAt     DateTime @map("added_at") @db.Timestamptz(6)
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?  @map("updated_by_id") @db.Uuid
+
+  @@unique([alertId, staffId])
+  @@index([staffId])
+  @@map("alert_recipient")
+}
+
+model AlertEvent {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  alertId     String   @map("alert_id") @db.Uuid
+  alert       Alert    @relation(fields: [alertId], references: [id])
+  kind        String   @db.VarChar(14) // RAISED, ESCALATED, LEVEL_SKIPPED, ACKNOWLEDGED, SETTLED or CANCELLED
+  level       Int?
+  at          DateTime @db.Timestamptz(6)
+  byStaffId   String?  @map("by_staff_id") @db.Uuid // null for the job and for RAISED (a report's author is never shown through its alert)
+  by          Staff?   @relation("AlertEventBy", fields: [byStaffId], references: [id])
+  note        String?  @db.VarChar(500)
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?  @map("updated_by_id") @db.Uuid
+
+  @@index([alertId, at])
+  @@map("alert_event")
+}
+
+model AlertAckSetting {
+  id            String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  kind          String   @db.VarChar(40)
+  level         Int
+  minutes       Int
+  effectiveFrom DateTime @map("effective_from") @db.Timestamptz(6)
+  reason        String   @db.VarChar(300)
+  setByStaffId  String?  @map("set_by_staff_id") @db.Uuid // null: the catalogue default, seeded
+  setBy         Staff?   @relation("AlertSettingSetBy", fields: [setByStaffId], references: [id])
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?  @map("updated_by_id") @db.Uuid
+
+  alerts Alert[]
+
+  @@index([kind, level, effectiveFrom])
+  @@map("alert_ack_setting")
+}

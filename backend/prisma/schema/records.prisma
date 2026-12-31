@@ -1,0 +1,283 @@
+// The medical records department (Phase 2 slice 26, docs/decisions/0030-medical-records.md): the record (chart) of every ended inpatient stay, its
+// completeness exceptions, its ICD-10 and procedure coding, its closing history and the retention rules. The chart row is created when the officer first acts
+// on an ended stay, never by a hook in another module. Rules in SQL (migrations mrd_tables and mrd_guards): guards in HIS34.
+
+// The record of one ended stay. OPEN (work in progress), CLOSED (frozen: the database refuses the clinical writes of the stay) or REOPENED (an approved
+// reopening; behaves as OPEN). closed_at is the last closure's time; closure_no counts the closures.
+model MrdChart {
+  id               String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  admissionId      String            @unique @map("admission_id") @db.Uuid
+  admission        Admission         @relation(fields: [admissionId], references: [id])
+  patientId        String            @map("patient_id") @db.Uuid
+  patient          Patient           @relation(fields: [patientId], references: [id])
+  status           String            @default("OPEN") @db.VarChar(8)
+  version          Int               @default(0)
+  fileReceivedOn   DateTime?         @map("file_received_on") @db.Date
+  fileReceivedById String?           @map("file_received_by_staff_id") @db.Uuid
+  fileReceivedBy   Staff?            @relation("MrdChartFileReceivedBy", fields: [fileReceivedById], references: [id], onDelete: Restrict)
+  paperPagesFiled  Boolean           @default(false) @map("paper_pages_filed")
+  closureNo        Int               @default(0) @map("closure_no")
+  closedAt         DateTime?         @map("closed_at") @db.Timestamptz(6)
+  closedById       String?           @map("closed_by_staff_id") @db.Uuid
+  closedBy         Staff?            @relation("MrdChartClosedBy", fields: [closedById], references: [id], onDelete: Restrict)
+  retentionClass   String?           @map("retention_class") @db.VarChar(7)
+  retainUntil      DateTime?         @map("retain_until") @db.Date // null with a retention class is a hold: no end date
+  retentionRuleId  String?           @map("retention_rule_id") @db.Uuid
+  retentionRule    MrdRetentionRule? @relation(fields: [retentionRuleId], references: [id], onDelete: Restrict)
+  createdAt        DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById      String            @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt        DateTime          @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById      String?           @map("updated_by_id") @db.Uuid
+
+  events          MrdChartEvent[]
+  diagnoses       MrdChartDiagnosis[]
+  procedures      MrdChartProcedure[]
+  exceptions      MrdChartException[]
+  reopenProposals MrdChartReopenProposal[]
+
+  @@index([patientId])
+  @@index([status, closedAt])
+  @@map("mrd_chart")
+}
+
+// Each closing and reopening, insert-only. A reopening carries its approval request.
+model MrdChartEvent {
+  id                String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  chartId           String   @map("chart_id") @db.Uuid
+  chart             MrdChart @relation(fields: [chartId], references: [id])
+  kind              String   @db.VarChar(8) // CLOSED or REOPENED
+  closureNo         Int      @map("closure_no")
+  at                DateTime @default(now()) @db.Timestamptz(6)
+  byStaffId         String   @map("by_staff_id") @db.Uuid
+  by                Staff    @relation("MrdChartEventBy", fields: [byStaffId], references: [id])
+  reason            String?  @db.VarChar(500)
+  approvalRequestId String?  @map("approval_request_id") @db.Uuid // no foreign key: the approvals table is generic
+  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById       String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt         DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById       String?  @map("updated_by_id") @db.Uuid
+
+  @@unique([chartId, closureNo, kind])
+  @@map("mrd_chart_event")
+}
+
+// The coded diagnoses of a chart: role PRINCIPAL, SECONDARY, EXTERNAL_CAUSE or UNDERLYING_DEATH. A save replaces the draft coding: the old rows get superseded_at
+// (nothing is deleted), the live rows are those without it.
+model MrdChartDiagnosis {
+  id           String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  chartId      String    @map("chart_id") @db.Uuid
+  chart        MrdChart  @relation(fields: [chartId], references: [id])
+  role         String    @db.VarChar(16)
+  icd10Code    String    @map("icd10_code") @db.VarChar(16)
+  icd10        Icd10Code @relation(fields: [icd10Code], references: [code])
+  position     Int       @db.SmallInt
+  supersededAt DateTime? @map("superseded_at") @db.Timestamptz(6)
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById  String    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt    DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById  String?   @map("updated_by_id") @db.Uuid
+
+  @@unique([chartId, role, position], map: "mrd_chart_diagnosis_live_position", where: raw("(superseded_at IS NULL)"))
+  @@unique([chartId, icd10Code], map: "mrd_chart_diagnosis_live_code", where: raw("((superseded_at IS NULL) AND (((role)::text = 'PRINCIPAL'::text) OR ((role)::text = 'SECONDARY'::text)))"))
+  @@index([chartId])
+  @@map("mrd_chart_diagnosis")
+}
+
+// The procedure master: a local list until the hospital loads ICD-10-PCS, ICD-9-CM Vol. 3 or its own list (MR5).
+model ProcedureCode {
+  code        String   @id @db.VarChar(16)
+  title       String   @db.VarChar(300)
+  system      String   @db.VarChar(30)
+  active      Boolean  @default(true)
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?  @map("updated_by_id") @db.Uuid
+
+  coded MrdChartProcedure[]
+
+  @@map("procedure_code")
+}
+
+model MrdChartProcedure {
+  id            String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  chartId       String        @map("chart_id") @db.Uuid
+  chart         MrdChart      @relation(fields: [chartId], references: [id])
+  procedureCode String        @map("procedure_code") @db.VarChar(16)
+  procedure     ProcedureCode @relation(fields: [procedureCode], references: [code])
+  doneOn        DateTime      @map("done_on") @db.Date
+  otCaseId      String?       @map("ot_case_id") @db.Uuid
+  otCase        OtCase?       @relation(fields: [otCaseId], references: [id])
+  position      Int           @db.SmallInt
+  supersededAt  DateTime?     @map("superseded_at") @db.Timestamptz(6)
+  createdAt     DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String        @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime      @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?       @map("updated_by_id") @db.Uuid
+
+  @@unique([chartId, position], map: "mrd_chart_procedure_live_position", where: raw("(superseded_at IS NULL)"))
+  @@unique([chartId, procedureCode, doneOn], map: "mrd_chart_procedure_live_day", where: raw("(superseded_at IS NULL)"))
+  @@index([chartId])
+  @@map("mrd_chart_procedure")
+}
+
+// An item accepted as missing by the officer (a completeness item that can no longer be fixed). Insert-only; one per chart and item.
+model MrdChartException {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  chartId     String   @map("chart_id") @db.Uuid
+  chart       MrdChart @relation(fields: [chartId], references: [id])
+  itemId      String   @map("item_id") @db.VarChar(30)
+  reason      String   @db.VarChar(500)
+  byStaffId   String   @map("by_staff_id") @db.Uuid
+  by          Staff    @relation("MrdChartExceptionBy", fields: [byStaffId], references: [id])
+  at          DateTime @default(now()) @db.Timestamptz(6)
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?  @map("updated_by_id") @db.Uuid
+
+  @@unique([chartId, itemId])
+  @@map("mrd_chart_exception")
+}
+
+// The retention rules (E8). A class has one rule per effective date; the rule in force on the closing date applies. Insert-only (a change is a new rule with a
+// later effective date, approved through records.retention_change). hold: no end date. The four defaults (MR11) are inserted by the migration.
+model MrdRetentionRule {
+  id                String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  class             String   @db.VarChar(7) // MLC, DEATH, MINOR or GENERAL
+  years             Int?
+  minorUntilAge     Int?     @map("minor_until_age")
+  hold              Boolean  @default(false)
+  effectiveFrom     DateTime @map("effective_from") @db.Date
+  approvalRequestId String?  @map("approval_request_id") @db.Uuid // no foreign key; null for the defaults
+  approvedAt        DateTime @default(now()) @map("approved_at") @db.Timestamptz(6)
+  approvedById      String?  @map("approved_by_staff_id") @db.Uuid
+  approvedBy        Staff?   @relation("MrdRetentionRuleApprovedBy", fields: [approvedById], references: [id], onDelete: Restrict)
+  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById       String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt         DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById       String?  @map("updated_by_id") @db.Uuid
+
+  charts MrdChart[]
+
+  @@unique([class, effectiveFrom])
+  @@map("mrd_retention_rule")
+}
+
+// A proposal to reopen a CLOSED record (the approval kind records.chart_reopen; the approval's subject is this row, so a rejected proposal does not close the door).
+// Insert-only. closure_no is the closing the proposal was made against: a later closing makes it stale.
+model MrdChartReopenProposal {
+  id                String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  chartId           String   @map("chart_id") @db.Uuid
+  chart             MrdChart @relation(fields: [chartId], references: [id])
+  closureNo         Int      @map("closure_no")
+  reason            String   @db.VarChar(500)
+  proposedByStaffId String   @map("proposed_by_staff_id") @db.Uuid
+  proposedBy        Staff    @relation("MrdReopenProposedBy", fields: [proposedByStaffId], references: [id])
+  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById       String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt         DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById       String?  @map("updated_by_id") @db.Uuid
+
+  @@index([chartId])
+  @@map("mrd_chart_reopen_proposal")
+}
+
+// A proposed retention rule (the approval kind records.retention_change; the approval's subject is this row). Insert-only. Approval adds a mrd_retention_rule row.
+model MrdRetentionProposal {
+  id                String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  class             String   @db.VarChar(7)
+  hold              Boolean
+  years             Int?
+  minorUntilAge     Int?     @map("minor_until_age")
+  effectiveFrom     DateTime @map("effective_from") @db.Date
+  reason            String   @db.VarChar(300)
+  proposedByStaffId String   @map("proposed_by_staff_id") @db.Uuid
+  proposedBy        Staff    @relation("MrdRetentionProposedBy", fields: [proposedByStaffId], references: [id])
+  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById       String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt         DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById       String?  @map("updated_by_id") @db.Uuid
+
+  @@index([class])
+  @@map("mrd_retention_proposal")
+}
+
+// A request for copies of the records of ended stays (E9): REQUESTED -> APPROVED (approval kind records.release) -> RELEASED, or REFUSED or CANCELLED. RELEASED, REFUSED
+// and CANCELLED are frozen (HIS34). The ID proof is its kind and last 4 characters only (MR15). No medico-legal detail is stored here, only needs_ms.
+model RecordRelease {
+  id                 String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  number             String    @unique @db.VarChar(16)
+  status             String    @default("REQUESTED") @db.VarChar(9)
+  version            Int       @default(0)
+  patientId          String    @map("patient_id") @db.Uuid
+  patient            Patient   @relation(fields: [patientId], references: [id])
+  requesterKind      String    @map("requester_kind") @db.VarChar(20)
+  requesterName      String    @map("requester_name") @db.VarChar(100)
+  relation           String?   @db.VarChar(60)
+  idProofType        String?   @map("id_proof_type") @db.VarChar(20)
+  idProofLast4       String?   @map("id_proof_last4") @db.VarChar(4)
+  purpose            String    @db.VarChar(300)
+  legalBasis         String    @map("legal_basis") @db.VarChar(30)
+  evidenceReference  String?   @map("evidence_reference") @db.VarChar(120)
+  evidenceDate       DateTime? @map("evidence_date") @db.Date
+  evidenceAuthority  String?   @map("evidence_authority") @db.VarChar(120)
+  evidenceOfficer    String?   @map("evidence_officer") @db.VarChar(120)
+  needsMs            Boolean   @map("needs_ms")
+  requestedByStaffId String    @map("requested_by_staff_id") @db.Uuid
+  requestedBy        Staff     @relation("RecordReleaseRequestedBy", fields: [requestedByStaffId], references: [id])
+  approvalRequestId  String?   @map("approval_request_id") @db.Uuid // no foreign key: the approvals table is generic
+  decidedByStaffId   String?   @map("decided_by_staff_id") @db.Uuid
+  decidedBy          Staff?    @relation("RecordReleaseDecidedBy", fields: [decidedByStaffId], references: [id], onDelete: Restrict)
+  decidedAt          DateTime? @map("decided_at") @db.Timestamptz(6)
+  decisionNote       String?   @map("decision_note") @db.VarChar(500)
+  cancelledByStaffId String?   @map("cancelled_by_staff_id") @db.Uuid
+  cancelledBy        Staff?    @relation("RecordReleaseCancelledBy", fields: [cancelledByStaffId], references: [id], onDelete: Restrict)
+  cancelledAt        DateTime? @map("cancelled_at") @db.Timestamptz(6)
+  cancelReason       String?   @map("cancel_reason") @db.VarChar(500)
+  releasedByStaffId  String?   @map("released_by_staff_id") @db.Uuid
+  releasedBy         Staff?    @relation("RecordReleaseReleasedBy", fields: [releasedByStaffId], references: [id], onDelete: Restrict)
+  releasedAt         DateTime? @map("released_at") @db.Timestamptz(6)
+  releaseMode        String?   @map("release_mode") @db.VarChar(9)
+  releaseCopies      Int?      @map("release_copies")
+  receivedBy         String?   @map("received_by") @db.VarChar(100)
+  receivedIdType     String?   @map("received_id_type") @db.VarChar(20)
+  receivedIdLast4    String?   @map("received_id_last4") @db.VarChar(4)
+  origin             String    @default("RECORDS") @db.VarChar(9) // RECORDS (asked for at records) or INSURANCE (a cashless case sent a pack, slice 27)
+  insCaseId          String?   @map("ins_case_id") @db.Uuid
+  insCase            InsCase?  @relation(fields: [insCaseId], references: [id])
+  medicoLegalReleaseId String? @map("medico_legal_release_id") @db.Uuid
+  medicoLegalRelease RecordRelease? @relation("MedicoLegalLink", fields: [medicoLegalReleaseId], references: [id])
+  linkedBy           RecordRelease[] @relation("MedicoLegalLink")
+  insEvents          InsCaseEvent[]
+  createdAt          DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById        String    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt          DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById        String?   @map("updated_by_id") @db.Uuid
+
+  items RecordReleaseItem[]
+
+  @@index([patientId])
+  @@index([status, createdAt])
+  @@index([insCaseId])
+  @@index([medicoLegalReleaseId])
+  @@map("record_release")
+}
+
+// One stay of a release request and the documents asked for from it. Insert-only, while the request is REQUESTED.
+model RecordReleaseItem {
+  id          String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  releaseId   String        @map("release_id") @db.Uuid
+  release     RecordRelease @relation(fields: [releaseId], references: [id])
+  admissionId String        @map("admission_id") @db.Uuid
+  admission   Admission     @relation(fields: [admissionId], references: [id])
+  documents   String[]
+  createdAt   DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String        @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime      @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?       @map("updated_by_id") @db.Uuid
+
+  @@unique([releaseId, admissionId])
+  @@index([admissionId])
+  @@map("record_release_item")
+}

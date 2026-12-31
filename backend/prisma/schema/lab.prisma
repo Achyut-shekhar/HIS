@@ -1,0 +1,407 @@
+// The laboratory for OPD orders (Phase 1 slice 11, docs/decisions/0015-laboratory.md).
+// Masters: a test definition per lab service, its parameters, and versioned range sets (ranges by sex and
+// age band, critical limits, a delta rule), all insert-only (a set is frozen once written; PROVISIONAL until
+// the pathologists approve one). Work: samples (one per container per collection; a rejected one makes an
+// AWAITING_COLLECTION recollection), the tests on them, one result per test with its values, immutable report
+// versions (a release is version 1, an amendment the next) and critical value entries.
+// Rules in SQL (migration lab_rules): guards in HIS18.
+
+enum LabContainer {
+  EDTA
+  FLUORIDE
+  PLAIN
+  URINE
+
+  @@map("lab_container")
+}
+
+enum LabParameterKind {
+  NUMERIC
+  TEXT
+
+  @@map("lab_parameter_kind")
+}
+
+enum LabRangeSetStatus {
+  PROVISIONAL
+  APPROVED
+
+  @@map("lab_range_set_status")
+}
+
+enum LabRangeSex {
+  ANY
+  MALE
+  FEMALE
+
+  @@map("lab_range_sex")
+}
+
+enum LabDeltaKind {
+  ABSOLUTE
+  PERCENT
+
+  @@map("lab_delta_kind")
+}
+
+enum LabSampleStatus {
+  AWAITING_COLLECTION
+  COLLECTED
+  RECEIVED
+  REJECTED
+
+  @@map("lab_sample_status")
+}
+
+enum LabRejectReason {
+  CLOTTED
+  HAEMOLYSED
+  MISLABELLED
+  INSUFFICIENT
+  OTHER
+
+  @@map("lab_reject_reason")
+}
+
+enum LabResultStatus {
+  RESULTED
+  VERIFIED
+  RELEASED
+
+  @@map("lab_result_status")
+}
+
+enum LabResultFlag {
+  NORMAL
+  LOW
+  HIGH
+  CRITICAL_LOW
+  CRITICAL_HIGH
+  NO_RANGE
+
+  @@map("lab_result_flag")
+}
+
+enum LabClosureKind {
+  COMMUNICATION
+  ACKNOWLEDGED
+
+  @@map("lab_closure_kind")
+}
+
+enum LabCommunicationHow {
+  PHONE
+  IN_PERSON
+
+  @@map("lab_communication_how")
+}
+
+model LabTestDefinition {
+  id               String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  serviceId        String          @unique @map("service_id") @db.Uuid
+  service          BillableService @relation(fields: [serviceId], references: [id])
+  container        LabContainer
+  needsPathologist Boolean         @map("needs_pathologist")
+  createdAt        DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById      String          @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt        DateTime        @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById      String?         @map("updated_by_id") @db.Uuid
+
+  parameters LabTestParameter[]
+  rangeSets  LabRangeSet[]
+
+  @@map("lab_test_definition")
+}
+
+model LabTestParameter {
+  id           String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  definitionId String            @map("definition_id") @db.Uuid
+  definition   LabTestDefinition @relation(fields: [definitionId], references: [id])
+  code         String            @db.VarChar(30)
+  name         String            @db.VarChar(80)
+  unit         String?           @db.VarChar(30)
+  kind         LabParameterKind
+  decimals     Int               @default(0)
+  position     Int
+  createdAt    DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById  String            @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt    DateTime          @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById  String?           @map("updated_by_id") @db.Uuid
+
+  rules        LabParameterRule[]
+  ranges       LabRange[]
+  resultValues LabResultValue[]
+  reportValues LabReportValue[]
+
+  @@unique([definitionId, code])
+  @@index([definitionId, position])
+  @@map("lab_test_parameter")
+}
+
+model LabRangeSet {
+  id                String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  definitionId      String            @map("definition_id") @db.Uuid
+  definition        LabTestDefinition @relation(fields: [definitionId], references: [id])
+  version           Int
+  status            LabRangeSetStatus @default(PROVISIONAL)
+  effectiveFrom     DateTime          @map("effective_from") @db.Date
+  note              String?           @db.VarChar(300)
+  // An APPROVED set names the approved lab.test_setup_change request that wrote it (HIS20); a PROVISIONAL (seed) set has none.
+  approvalRequestId String?           @unique @map("approval_request_id") @db.Uuid
+  createdAt         DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById       String            @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt         DateTime          @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById       String?           @map("updated_by_id") @db.Uuid
+
+  rules   LabParameterRule[]
+  ranges  LabRange[]
+  results LabResult[]
+  reports LabReportVersion[]
+
+  @@unique([definitionId, version])
+  @@map("lab_range_set")
+}
+
+// A parameter's critical limits (inclusive) and delta rule within one set.
+model LabParameterRule {
+  id              String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  setId           String           @map("set_id") @db.Uuid
+  set             LabRangeSet      @relation(fields: [setId], references: [id])
+  parameterId     String           @map("parameter_id") @db.Uuid
+  parameter       LabTestParameter @relation(fields: [parameterId], references: [id])
+  criticalLow     Decimal?         @map("critical_low") @db.Decimal(14, 4)
+  criticalHigh    Decimal?         @map("critical_high") @db.Decimal(14, 4)
+  deltaKind       LabDeltaKind?    @map("delta_kind")
+  deltaThreshold  Decimal?         @map("delta_threshold") @db.Decimal(14, 4)
+  deltaWindowDays Int?             @map("delta_window_days")
+  createdAt       DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById     String           @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt       DateTime         @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById     String?          @map("updated_by_id") @db.Uuid
+
+  @@unique([setId, parameterId])
+  @@map("lab_parameter_rule")
+}
+
+// age_max_days is exclusive; null means no upper bound.
+model LabRange {
+  id          String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  setId       String           @map("set_id") @db.Uuid
+  set         LabRangeSet      @relation(fields: [setId], references: [id])
+  parameterId String           @map("parameter_id") @db.Uuid
+  parameter   LabTestParameter @relation(fields: [parameterId], references: [id])
+  sex         LabRangeSex
+  ageMinDays  Int              @map("age_min_days")
+  ageMaxDays  Int?             @map("age_max_days")
+  low         Decimal?         @db.Decimal(14, 4)
+  high        Decimal?         @db.Decimal(14, 4)
+  createdAt   DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String           @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime         @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?          @map("updated_by_id") @db.Uuid
+
+  @@index([setId, parameterId])
+  @@map("lab_range")
+}
+
+// One sample per container per collection. A recollection (a rejected sample's replacement) waits
+// AWAITING_COLLECTION with no number until it is collected.
+model LabSample {
+  id             String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  sampleNo       String?          @unique @map("sample_no") @db.VarChar(15)
+  encounterId    String           @map("encounter_id") @db.Uuid
+  encounter      Encounter        @relation(fields: [encounterId], references: [id])
+  patientId      String           @map("patient_id") @db.Uuid
+  patient        Patient          @relation(fields: [patientId], references: [id])
+  container      LabContainer
+  status         LabSampleStatus
+  version        Int              @default(0)
+  recollectOfId  String?          @map("recollect_of_id") @db.Uuid
+  recollectOf    LabSample?       @relation("LabRecollect", fields: [recollectOfId], references: [id])
+  patientAgeDays Int?             @map("patient_age_days")
+  patientSex     String?          @map("patient_sex") @db.VarChar(10)
+  collectedAt    DateTime?        @map("collected_at") @db.Timestamptz(6)
+  collectedById  String?          @map("collected_by_id") @db.Uuid
+  idCheckedAt    DateTime?        @map("id_checked_at") @db.Timestamptz(6)
+  idCheckedById  String?          @map("id_checked_by_id") @db.Uuid
+  receivedAt     DateTime?        @map("received_at") @db.Timestamptz(6)
+  receivedById   String?          @map("received_by_id") @db.Uuid
+  rejectedAt     DateTime?        @map("rejected_at") @db.Timestamptz(6)
+  rejectedById   String?          @map("rejected_by_id") @db.Uuid
+  rejectReason   LabRejectReason? @map("reject_reason")
+  rejectNote     String?          @map("reject_note") @db.VarChar(200)
+  createdAt      DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById    String           @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt      DateTime         @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById    String?          @map("updated_by_id") @db.Uuid
+
+  recollections LabSample[]     @relation("LabRecollect")
+  items         LabSampleItem[]
+  results       LabResult[]
+
+  @@index([status, collectedAt])
+  @@index([encounterId])
+  @@index([patientId])
+  @@index([recollectOfId])
+  @@map("lab_sample")
+}
+
+model LabSampleItem {
+  id          String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  sampleId    String            @map("sample_id") @db.Uuid
+  sample      LabSample         @relation(fields: [sampleId], references: [id])
+  orderItemId String            @map("order_item_id") @db.Uuid
+  orderItem   ClinicalOrderItem @relation(fields: [orderItemId], references: [id])
+  createdAt   DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String            @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime          @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?           @map("updated_by_id") @db.Uuid
+
+  @@unique([sampleId, orderItemId])
+  @@index([orderItemId])
+  @@map("lab_sample_item")
+}
+
+// One result per ordered test: RESULTED (values editable) -> VERIFIED -> RELEASED (report versions).
+model LabResult {
+  id            String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orderItemId   String            @unique @map("order_item_id") @db.Uuid
+  orderItem     ClinicalOrderItem @relation(fields: [orderItemId], references: [id])
+  encounterId   String            @map("encounter_id") @db.Uuid
+  encounter     Encounter         @relation(fields: [encounterId], references: [id])
+  patientId     String            @map("patient_id") @db.Uuid
+  patient       Patient           @relation(fields: [patientId], references: [id])
+  sampleId      String            @map("sample_id") @db.Uuid
+  sample        LabSample         @relation(fields: [sampleId], references: [id])
+  rangeSetId    String            @map("range_set_id") @db.Uuid
+  rangeSet      LabRangeSet       @relation(fields: [rangeSetId], references: [id])
+  status        LabResultStatus   @default(RESULTED)
+  version       Int               @default(0)
+  reportVersion Int               @default(0) @map("report_version")
+  enteredById   String            @map("entered_by_id") @db.Uuid
+  enteredAt     DateTime          @default(now()) @map("entered_at") @db.Timestamptz(6)
+  verifiedById  String?           @map("verified_by_id") @db.Uuid
+  verifiedAt    DateTime?         @map("verified_at") @db.Timestamptz(6)
+  releasedById  String?           @map("released_by_id") @db.Uuid
+  releasedAt    DateTime?         @map("released_at") @db.Timestamptz(6)
+  createdAt     DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String            @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime          @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?           @map("updated_by_id") @db.Uuid
+
+  values    LabResultValue[]
+  reports   LabReportVersion[]
+  criticals LabCriticalEntry[]
+
+  @@index([status])
+  @@index([encounterId])
+  @@index([patientId])
+  @@index([sampleId])
+  @@map("lab_result")
+}
+
+model LabResultValue {
+  id            String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  resultId      String           @map("result_id") @db.Uuid
+  result        LabResult        @relation(fields: [resultId], references: [id])
+  parameterId   String           @map("parameter_id") @db.Uuid
+  parameter     LabTestParameter @relation(fields: [parameterId], references: [id])
+  valueText     String           @map("value_text") @db.VarChar(200)
+  valueNum      Decimal?         @map("value_num") @db.Decimal(14, 4)
+  flag          LabResultFlag?
+  delta         Boolean          @default(false)
+  previousValue String?          @map("previous_value") @db.VarChar(200)
+  previousAt    DateTime?        @map("previous_at") @db.Date
+  rangeLow      Decimal?         @map("range_low") @db.Decimal(14, 4)
+  rangeHigh     Decimal?         @map("range_high") @db.Decimal(14, 4)
+  createdAt     DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String           @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime         @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?          @map("updated_by_id") @db.Uuid
+
+  @@unique([resultId, parameterId])
+  @@map("lab_result_value")
+}
+
+// Insert only: version 1 is the release, later versions are amendments (with a reason).
+model LabReportVersion {
+  id           String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  resultId     String      @map("result_id") @db.Uuid
+  result       LabResult   @relation(fields: [resultId], references: [id])
+  versionNo    Int         @map("version_no")
+  reason       String?     @db.VarChar(200)
+  rangeSetId   String      @map("range_set_id") @db.Uuid
+  rangeSet     LabRangeSet @relation(fields: [rangeSetId], references: [id])
+  enteredById  String      @map("entered_by_id") @db.Uuid
+  verifiedById String      @map("verified_by_id") @db.Uuid
+  releasedById String      @map("released_by_id") @db.Uuid
+  releasedAt   DateTime    @default(now()) @map("released_at") @db.Timestamptz(6)
+  createdAt    DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById  String      @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt    DateTime    @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById  String?     @map("updated_by_id") @db.Uuid
+
+  values LabReportValue[]
+
+  @@unique([resultId, versionNo])
+  @@map("lab_report_version")
+}
+
+model LabReportValue {
+  id            String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  reportId      String           @map("report_id") @db.Uuid
+  report        LabReportVersion @relation(fields: [reportId], references: [id])
+  parameterId   String           @map("parameter_id") @db.Uuid
+  parameter     LabTestParameter @relation(fields: [parameterId], references: [id])
+  valueText     String           @map("value_text") @db.VarChar(200)
+  valueNum      Decimal?         @map("value_num") @db.Decimal(14, 4)
+  flag          LabResultFlag?
+  delta         Boolean          @default(false)
+  previousValue String?          @map("previous_value") @db.VarChar(200)
+  previousAt    DateTime?        @map("previous_at") @db.Date
+  rangeLow      Decimal?         @map("range_low") @db.Decimal(14, 4)
+  rangeHigh     Decimal?         @map("range_high") @db.Decimal(14, 4)
+  createdAt     DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String           @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime         @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?          @map("updated_by_id") @db.Uuid
+
+  @@unique([reportId, parameterId])
+  @@index([parameterId])
+  @@map("lab_report_value")
+}
+
+// A critical value: opens when the test is verified, closes once with a named recipient (the technician records
+// who was told, or the ordering doctor acknowledges). Overdue is computed from opened_at, never stored.
+model LabCriticalEntry {
+  id                    String               @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  resultId              String               @map("result_id") @db.Uuid
+  result                LabResult            @relation(fields: [resultId], references: [id])
+  encounterId           String               @map("encounter_id") @db.Uuid
+  patientId             String               @map("patient_id") @db.Uuid
+  patient               Patient              @relation(fields: [patientId], references: [id])
+  orderingDoctorStaffId String               @map("ordering_doctor_staff_id") @db.Uuid
+  verifiedById          String               @map("verified_by_id") @db.Uuid
+  parameterCode         String               @map("parameter_code") @db.VarChar(30)
+  flag                  LabResultFlag
+  valueText             String               @map("value_text") @db.VarChar(200)
+  openedAt              DateTime             @default(now()) @map("opened_at") @db.Timestamptz(6)
+  closedAt              DateTime?            @map("closed_at") @db.Timestamptz(6)
+  closedById            String?              @map("closed_by_id") @db.Uuid
+  closedHow             LabClosureKind?      @map("closed_how")
+  toName                String?              @map("to_name") @db.VarChar(80)
+  toRole                String?              @map("to_role") @db.VarChar(60)
+  how                   LabCommunicationHow?
+  toldAt                DateTime?            @map("told_at") @db.Timestamptz(6)
+  readBack              Boolean?             @map("read_back")
+  createdAt             DateTime             @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById           String               @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt             DateTime             @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById           String?              @map("updated_by_id") @db.Uuid
+
+  // One open entry per test.
+  @@unique([resultId], map: "lab_critical_one_open", where: raw("closed_at IS NULL"))
+  @@index([openedAt])
+  @@index([patientId])
+  @@map("lab_critical_entry")
+}

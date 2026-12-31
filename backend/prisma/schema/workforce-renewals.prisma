@@ -1,0 +1,44 @@
+// Renewal alerts (slice 31, Hospital HR 7; decision 0035): one row per (subject, threshold). The subject is a professional registration (subject_id = professional_registration.id)
+// or a training completion of a mandatory course (subject_id = hr_training_completion.id). The job hr.renewal_alerts raises a threshold once (the unique index makes a second run raise
+// nothing) and sets resolved_on when the subject is renewed. An EXPIRED registration alert is a report to the medical superintendent and waits for an acknowledgement (who, when, note).
+// Hand-written SQL in migration 20261227110000_renewal_alerts: the subject is checked, thresholds per kind, the crossing date, the guard (HIS40), audit and grants.
+
+enum HrRenewalKind {
+  REGISTRATION
+  CERTIFICATE
+
+  @@map("hr_renewal_kind")
+}
+
+enum HrRenewalThreshold {
+  D60
+  D30
+  D7
+  EXPIRED
+
+  @@map("hr_renewal_threshold")
+}
+
+model HrRenewalAlert {
+  id               String             @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  kind             HrRenewalKind
+  subjectId        String             @map("subject_id") @db.Uuid
+  staffId          String             @map("staff_id") @db.Uuid
+  staff            Staff              @relation(fields: [staffId], references: [id])
+  threshold        HrRenewalThreshold
+  validUntil       DateTime           @map("valid_until") @db.Date
+  raisedOn         DateTime           @map("raised_on") @db.Date
+  resolvedOn       DateTime?          @map("resolved_on") @db.Date
+  acknowledgedById String?            @map("acknowledged_by_id") @db.Uuid
+  acknowledgedAt   DateTime?          @map("acknowledged_at") @db.Timestamptz(6)
+  ackNote          String?            @map("ack_note") @db.VarChar(300)
+  createdAt        DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById      String             @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt        DateTime           @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById      String?            @map("updated_by_id") @db.Uuid
+
+  @@unique([kind, subjectId, threshold])
+  @@index([staffId])
+  @@index([raisedOn])
+  @@map("hr_renewal_alert")
+}

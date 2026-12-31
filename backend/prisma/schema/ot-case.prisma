@@ -1,0 +1,200 @@
+// The operation theatre case (Phase 2 slice 22, backend part 2; docs/decisions/0026-ot.md): the case of a booking, the surgical safety checklist,
+// the anaesthesia record, the operation note and their addenda. Guards in HIS30 (migration ot_case). The consumables and implants used (ot_item_use)
+// are added by the next part of the slice: it adds `items OtItemUse[]` to OtCase.
+
+// One case per booking: checked in by the OT nurse (created_by_id / created_at), the six times of the operation, closed once.
+model OtCase {
+  id                 String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  bookingId          String    @unique @map("booking_id") @db.Uuid
+  booking            OtBooking @relation(fields: [bookingId], references: [id])
+  patientId          String    @map("patient_id") @db.Uuid
+  patient            Patient   @relation(fields: [patientId], references: [id])
+  inOtAt             DateTime  @map("in_ot_at") @db.Timestamptz(6)
+  anaesthesiaStartAt DateTime? @map("anaesthesia_start_at") @db.Timestamptz(6)
+  incisionAt         DateTime? @map("incision_at") @db.Timestamptz(6)
+  closureAt          DateTime? @map("closure_at") @db.Timestamptz(6)
+  anaesthesiaEndAt   DateTime? @map("anaesthesia_end_at") @db.Timestamptz(6)
+  outOtAt            DateTime? @map("out_ot_at") @db.Timestamptz(6)
+  outTo              String?   @map("out_to") @db.VarChar(5)
+  outToText          String?   @map("out_to_text") @db.VarChar(100)
+  status             String    @default("IN_PROGRESS") @db.VarChar(11)
+  closedById         String?   @map("closed_by_id") @db.Uuid
+  closedAt           DateTime? @map("closed_at") @db.Timestamptz(6)
+  version            Int       @default(0)
+  createdAt          DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById        String    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt          DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById        String?   @map("updated_by_id") @db.Uuid
+
+  checklistPhases   OtChecklistPhase[]
+  anaesthesiaRecord OtAnaesthesiaRecord?
+  operationNote     OtOperationNote?
+  items             OtItemUse[]
+  mrdProcedures     MrdChartProcedure[] // slice 26
+
+  @@index([status])
+  @@map("ot_case")
+}
+
+// The WHO Surgical Safety Checklist items (reference data seeded by the migration; shared/src/ot-rules.js CHECKLIST_ITEMS is the source and a test
+// compares the two). `answers` are the allowed answers and `reason_on` those that need a reason.
+model OtChecklistItem {
+  code     String   @id @db.VarChar(40)
+  phase    String   @db.VarChar(8)
+  position Int      @db.SmallInt
+  answers  String[]
+  reasonOn String[] @map("reason_on")
+
+  answersGiven OtChecklistAnswer[]
+
+  @@map("ot_checklist_item")
+}
+
+// A completed phase of a case (insert only: frozen). Completed by the user who wrote it (created_by_id) at completed_at.
+model OtChecklistPhase {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  caseId      String   @map("case_id") @db.Uuid
+  case        OtCase   @relation(fields: [caseId], references: [id])
+  phase       String   @db.VarChar(8)
+  completedAt DateTime @default(now()) @map("completed_at") @db.Timestamptz(6)
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?  @map("updated_by_id") @db.Uuid
+
+  answers OtChecklistAnswer[]
+
+  @@unique([caseId, phase])
+  @@map("ot_checklist_phase")
+}
+
+// The answer to one item of a completed phase (insert only, with the phase).
+model OtChecklistAnswer {
+  id          String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  phaseId     String           @map("phase_id") @db.Uuid
+  phase       OtChecklistPhase @relation(fields: [phaseId], references: [id])
+  itemCode    String           @map("item_code") @db.VarChar(40)
+  item        OtChecklistItem  @relation(fields: [itemCode], references: [code])
+  answer      String           @db.VarChar(14)
+  reason      String?          @db.VarChar(200)
+  createdAt   DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String           @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime         @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?          @map("updated_by_id") @db.Uuid
+
+  @@unique([phaseId, itemCode])
+  @@map("ot_checklist_answer")
+}
+
+// The anaesthesia record of a case: a draft saved as often as needed, then signed and frozen (the database refuses every later change); addenda after.
+model OtAnaesthesiaRecord {
+  id                   String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  caseId               String    @unique @map("case_id") @db.Uuid
+  case                 OtCase    @relation(fields: [caseId], references: [id])
+  anaesthesiaType      String    @map("anaesthesia_type") @db.VarChar(14)
+  asaClass             String    @map("asa_class") @db.VarChar(3)
+  airwayDevice         String?   @map("airway_device") @db.VarChar(200)
+  drugsAndDoses        String?   @map("drugs_and_doses") @db.VarChar(1000)
+  fluidsAndBlood       String?   @map("fluids_and_blood") @db.VarChar(1000)
+  estimatedBloodLossMl Int?      @map("estimated_blood_loss_ml")
+  events               String?   @db.VarChar(1000)
+  status               String    @default("DRAFT") @db.VarChar(6)
+  signedAt             DateTime? @map("signed_at") @db.Timestamptz(6)
+  signedById           String?   @map("signed_by_id") @db.Uuid
+  version              Int       @default(0)
+  createdAt            DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById          String    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt            DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById          String?   @map("updated_by_id") @db.Uuid
+
+  addenda OtAnaesthesiaAddendum[]
+
+  @@map("ot_anaesthesia_record")
+}
+
+model OtAnaesthesiaAddendum {
+  id          String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  recordId    String              @map("record_id") @db.Uuid
+  record      OtAnaesthesiaRecord @relation(fields: [recordId], references: [id])
+  text        String              @db.VarChar(1000)
+  createdAt   DateTime            @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String              @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime            @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?             @map("updated_by_id") @db.Uuid
+
+  @@index([recordId, createdAt])
+  @@map("ot_anaesthesia_addendum")
+}
+
+// The operation note of a case: a draft, then signed and frozen; addenda after. The implants are listed from the items used (not stored here).
+model OtOperationNote {
+  id                   String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  caseId               String           @unique @map("case_id") @db.Uuid
+  case                 OtCase           @relation(fields: [caseId], references: [id])
+  procedureServiceId   String?          @map("procedure_service_id") @db.Uuid
+  procedureService     BillableService? @relation(fields: [procedureServiceId], references: [id])
+  procedureText        String?          @map("procedure_text") @db.VarChar(200)
+  side                 String?          @db.VarChar(14)
+  findings             String?          @db.VarChar(1000)
+  steps                String?          @db.VarChar(4000)
+  specimens            String?          @db.VarChar(500)
+  estimatedBloodLossMl Int?             @map("estimated_blood_loss_ml")
+  complications        String?          @db.VarChar(1000)
+  postOpInstructions   String?          @map("post_op_instructions") @db.VarChar(1000)
+  status               String           @default("DRAFT") @db.VarChar(6)
+  signedAt             DateTime?        @map("signed_at") @db.Timestamptz(6)
+  signedById           String?          @map("signed_by_id") @db.Uuid
+  version              Int              @default(0)
+  createdAt            DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById          String           @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt            DateTime         @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById          String?          @map("updated_by_id") @db.Uuid
+
+  addenda OtOperationNoteAddendum[]
+
+  @@map("ot_operation_note")
+}
+
+model OtOperationNoteAddendum {
+  id          String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  noteId      String          @map("note_id") @db.Uuid
+  note        OtOperationNote @relation(fields: [noteId], references: [id])
+  text        String          @db.VarChar(1000)
+  createdAt   DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String          @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime        @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?         @map("updated_by_id") @db.Uuid
+
+  @@index([noteId, createdAt])
+  @@map("ot_operation_note_addendum")
+}
+
+// A consumable, an implant or an OT drug used in a case (slice 22, O7): one batch of the OT store, one stock movement (OT_USE) and one charge
+// (OT_ITEM_USE) per line; cancelled before the case closes (OT_USE_CANCEL, the charge reversed), frozen after. An IMPLANT line is one unit with a
+// serial, unique per item among the lines that stand. Guards in HIS30 (migration ot_item_use).
+model OtItemUse {
+  id            String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  caseId        String    @map("case_id") @db.Uuid
+  case          OtCase    @relation(fields: [caseId], references: [id])
+  itemId        String    @map("item_id") @db.Uuid
+  item          DrugItem  @relation(fields: [itemId], references: [id])
+  batchId       String    @map("batch_id") @db.Uuid
+  batch         DrugBatch @relation(fields: [batchId], references: [id])
+  units         Int
+  serialNo      String?   @map("serial_no") @db.VarChar(60)
+  status        String    @default("ACTIVE") @db.VarChar(9)
+  cancelReason  String?   @map("cancel_reason") @db.VarChar(200)
+  cancelledAt   DateTime? @map("cancelled_at") @db.Timestamptz(6)
+  cancelledById String?   @map("cancelled_by_id") @db.Uuid
+  version       Int       @default(0)
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?   @map("updated_by_id") @db.Uuid
+
+  @@unique([itemId, serialNo], map: "ot_item_use_serial_live", where: raw("serial_no IS NOT NULL AND cancelled_at IS NULL"))
+  @@index([caseId])
+  @@index([itemId])
+  @@index([batchId])
+  @@map("ot_item_use")
+}

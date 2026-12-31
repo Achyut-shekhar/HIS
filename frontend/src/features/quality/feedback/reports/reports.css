@@ -1,0 +1,34 @@
+/* The printed feedback reports (slice 35): plain tables on a full page, under .his-print-root (shared/slip.css leaves everything else out of the printout). */
+.his-fbreport {
+  font-family: "Inter Variable", Arial, sans-serif;
+  color: #000;
+  background: #fff;
+  font-size: 10pt;
+  line-height: 1.35;
+}
+.his-fbreport h1 {
+  font-size: 14pt;
+  margin: 0 0 1mm;
+}
+.his-fbreport h2 {
+  font-size: 11pt;
+  margin: 5mm 0 1mm;
+}
+.his-fbreport p {
+  margin: 0 0 2mm;
+}
+.his-fbreport table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-bottom: 2mm;
+}
+.his-fbreport th,
+.his-fbreport td {
+  border: 1px solid #666;
+  padding: 1mm 2mm;
+  text-align: left;
+  vertical-align: top;
+}
+.his-fbreport tr {
+  break-inside: avoid;
+}

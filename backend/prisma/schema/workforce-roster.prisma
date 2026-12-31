@@ -1,0 +1,150 @@
+// Rosters and staffing norms (slice 30, Hospital HR 3; decision 0034). Everything Prisma cannot express (the double-booking exclusion constraint, CHECKs,
+// triggers, grants, audit) is hand-written SQL in migration 20261226100000_workforce_rosters. Nothing is deleted: a shift taken off a roster is
+// marked removed (removed_at), and a norm change adds a row.
+
+enum HrRosterShift {
+  MORNING
+  EVENING
+  NIGHT
+  GENERAL
+
+  @@map("hr_roster_shift")
+}
+
+enum HrRosterStatus {
+  DRAFT
+  PUBLISHED
+
+  @@map("hr_roster_status")
+}
+
+enum HrRosterEntryStatus {
+  ON_DUTY
+  ON_LEAVE
+
+  @@map("hr_roster_entry_status")
+}
+
+enum HrRosterEntrySource {
+  PLANNED
+  COVER
+  SWAP
+  AMENDED
+
+  @@map("hr_roster_entry_source")
+}
+
+// The target number of staff per shift for one unit or one department. A change adds a row; the norm in force for a date is the row of the shift with
+// the latest valid_from on or before it (a later seq wins a tie).
+model HrStaffingNorm {
+  id              String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  seq             Int            @unique @default(autoincrement())
+  unitId          String?        @map("unit_id") @db.Uuid
+  unit            Unit?          @relation(fields: [unitId], references: [id])
+  departmentId    String?        @map("department_id") @db.Uuid
+  department      Department?    @relation(fields: [departmentId], references: [id])
+  shift           HrRosterShift
+  patientsPerStaff Int?          @map("patients_per_staff") @db.SmallInt
+  minimumStaff    Int            @map("minimum_staff") @db.SmallInt
+  validFrom       DateTime       @map("valid_from") @db.Date
+  createdAt       DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById     String         @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt       DateTime       @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById     String?        @map("updated_by_id") @db.Uuid
+
+  @@index([unitId, shift, validFrom])
+  @@index([departmentId, shift, validFrom])
+  @@map("hr_staffing_norm")
+}
+
+model HrRoster {
+  id            String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  unitId        String?        @map("unit_id") @db.Uuid
+  unit          Unit?          @relation(fields: [unitId], references: [id])
+  departmentId  String?        @map("department_id") @db.Uuid
+  department    Department?    @relation(fields: [departmentId], references: [id])
+  weekStart     DateTime       @map("week_start") @db.Date
+  status        HrRosterStatus @default(DRAFT)
+  version       Int            @default(0)
+  publishedAt   DateTime?      @map("published_at") @db.Timestamptz(6)
+  publishedById String?        @map("published_by_id") @db.Uuid
+  createdAt     DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String         @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime       @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?        @map("updated_by_id") @db.Uuid
+
+  entries        HrRosterEntry[]
+  acknowledgements HrRosterAck[]
+  amendments     HrRosterAmendment[]
+
+  @@unique([unitId, weekStart], map: "hr_roster_one_per_unit_week", where: raw("unit_id IS NOT NULL"))
+  @@unique([departmentId, weekStart], map: "hr_roster_one_per_department_week", where: raw("department_id IS NOT NULL"))
+  @@index([weekStart])
+  @@map("hr_roster")
+}
+
+model HrRosterEntry {
+  id          String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  rosterId    String              @map("roster_id") @db.Uuid
+  roster      HrRoster            @relation(fields: [rosterId], references: [id])
+  staffId     String              @map("staff_id") @db.Uuid
+  staff       Staff               @relation(fields: [staffId], references: [id])
+  date        DateTime            @db.Date
+  shift       HrRosterShift
+  startsAt    DateTime            @map("starts_at") @db.Timestamptz(6)
+  endsAt      DateTime            @map("ends_at") @db.Timestamptz(6)
+  status      HrRosterEntryStatus @default(ON_DUTY)
+  source      HrRosterEntrySource @default(PLANNED)
+  note        String?             @db.VarChar(200)
+  leaveId     String?             @map("leave_id") @db.Uuid // the approved leave that made it ON_LEAVE or a COVER
+  leave       HrLeave?            @relation(fields: [leaveId], references: [id], onDelete: Restrict)
+  removedAt   DateTime?           @map("removed_at") @db.Timestamptz(6)
+  removedById String?             @map("removed_by_id") @db.Uuid
+  createdAt   DateTime            @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String              @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime            @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?             @map("updated_by_id") @db.Uuid
+
+  leaveCovers HrLeaveCover[]
+  swapsGiven  HrShiftSwap[]       @relation("HrSwapGive")
+  swapsTaken  HrShiftSwap[]       @relation("HrSwapTake")
+
+  @@unique([rosterId, staffId, date, shift], map: "hr_roster_entry_one_shift_each", where: raw("removed_at IS NULL"))
+  @@index([rosterId])
+  @@index([staffId, startsAt])
+  @@map("hr_roster_entry")
+}
+
+// A shortfall acknowledged with a note when publishing or amending: what was required and rostered at that moment. Append-only.
+model HrRosterAck {
+  id          String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  rosterId    String        @map("roster_id") @db.Uuid
+  roster      HrRoster      @relation(fields: [rosterId], references: [id])
+  date        DateTime      @db.Date
+  shift       HrRosterShift
+  required    Int           @db.SmallInt
+  rostered    Int           @db.SmallInt
+  note        String        @db.VarChar(200)
+  createdAt   DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String        @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime      @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?       @map("updated_by_id") @db.Uuid
+
+  @@index([rosterId, date, shift])
+  @@map("hr_roster_ack")
+}
+
+// The reason for a change to a published roster (one row per amendment, in the same transaction as its entry changes). Append-only.
+model HrRosterAmendment {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  rosterId    String   @map("roster_id") @db.Uuid
+  roster      HrRoster @relation(fields: [rosterId], references: [id])
+  reason      String   @db.VarChar(200)
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?  @map("updated_by_id") @db.Uuid
+
+  @@index([rosterId])
+  @@map("hr_roster_amendment")
+}

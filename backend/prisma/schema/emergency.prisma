@@ -1,0 +1,252 @@
+// Emergency department (Phase 2 slice 14, docs/decisions/0018-emergency.md). An emergency case is an encounter of type
+// EMERGENCY (opd.prisma) plus the rows here: the case itself (ed_case, 1:1 with the encounter), the insert-only
+// triage, doctor assignment and medication chart, the one disposition and the one hand-over, and the versioned triage
+// scale. The medico-legal tables come in the same slice (mlc.prisma-style SQL, no relation field points at them).
+// Rules in SQL (migration emergency_tables): guards in HIS21 (state order, one open case, frozen after hand-over).
+
+enum EdArrivalMode {
+  WALK_IN
+  AMBULANCE
+  POLICE
+  REFERRED_IN
+
+  @@map("ed_arrival_mode")
+}
+
+enum EdTriageCategory {
+  RED
+  YELLOW
+  GREEN
+
+  @@map("ed_triage_category")
+}
+
+enum EdScaleStatus {
+  PROVISIONAL
+  APPROVED
+
+  @@map("ed_scale_status")
+}
+
+enum EdDispositionKind {
+  ADMIT
+  HOME
+  OPD
+  LAMA
+  DEATH
+  REFERRED_OUT
+
+  @@map("ed_disposition_kind")
+}
+
+enum EdDuesStatus {
+  SETTLED
+  OUTSTANDING
+  PANEL
+
+  @@map("ed_dues_status")
+}
+
+enum EdMedicationOutcome {
+  GIVEN
+  NOT_GIVEN
+
+  @@map("ed_medication_outcome")
+}
+
+// One row per emergency encounter. The timestamps only move forward; is_mlc never goes back to false.
+model EdCase {
+  id                String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  encounterId       String        @unique @map("encounter_id") @db.Uuid
+  encounter         Encounter     @relation(fields: [encounterId], references: [id])
+  patientId         String        @map("patient_id") @db.Uuid
+  patient           Patient       @relation(fields: [patientId], references: [id])
+  unitId            String        @map("unit_id") @db.Uuid
+  unit              Unit          @relation(fields: [unitId], references: [id])
+  arrivedAt         DateTime      @default(now()) @map("arrived_at") @db.Timestamptz(6)
+  arrivalMode       EdArrivalMode @map("arrival_mode")
+  broughtByName     String?       @map("brought_by_name") @db.VarChar(100)
+  broughtByPhone    String?       @map("brought_by_phone") @db.Char(10)
+  broughtByRelation String?       @map("brought_by_relation") @db.VarChar(40)
+  chiefComplaint    String?       @map("chief_complaint") @db.VarChar(500)
+  firstTriagedAt    DateTime?     @map("first_triaged_at") @db.Timestamptz(6)
+  doctorFirstSeenAt DateTime?     @map("doctor_first_seen_at") @db.Timestamptz(6)
+  disposedAt        DateTime?     @map("disposed_at") @db.Timestamptz(6)
+  departedAt        DateTime?     @map("departed_at") @db.Timestamptz(6)
+  isMlc             Boolean       @default(false) @map("is_mlc")
+  notedExistingUhid String?       @map("noted_existing_uhid") @db.Char(11) // identify: "has a record already" (merged in slice 15)
+  version           Int           @default(0)
+  createdAt         DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById       String        @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt         DateTime      @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById       String?       @map("updated_by_id") @db.Uuid
+
+  triages     EdTriage[]
+  assignments EdDoctorAssignment[]
+  medication  EdMedicationGiven[]
+  disposition EdDisposition?
+  handover    EdHandover?
+
+  @@unique([patientId], map: "ed_case_one_open_per_patient", where: raw("departed_at IS NULL"))
+  @@index([patientId])
+  @@index([unitId, arrivedAt])
+  @@index([arrivedAt])
+  @@map("ed_case")
+}
+
+// Versioned like the vital ranges. Insert-only rows; the seed writes the provisional set.
+model EdTriageScaleVersion {
+  id          String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  versionNo   Int           @unique @map("version_no")
+  status      EdScaleStatus
+  note        String?       @db.VarChar(300)
+  createdAt   DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String        @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime      @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?       @map("updated_by_id") @db.Uuid
+
+  categories EdTriageScaleCategory[]
+  triages    EdTriage[]
+
+  @@map("ed_triage_scale_version")
+}
+
+model EdTriageScaleCategory {
+  id             String               @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  scaleVersionId String               @map("scale_version_id") @db.Uuid
+  scaleVersion   EdTriageScaleVersion @relation(fields: [scaleVersionId], references: [id])
+  category       EdTriageCategory
+  name           String               @db.VarChar(40)
+  targetMinutes  Int                  @map("target_minutes")
+  rank           Int                  @db.SmallInt
+  createdAt      DateTime             @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById    String               @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt      DateTime             @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById    String?              @map("updated_by_id") @db.Uuid
+
+  @@unique([scaleVersionId, category])
+  @@map("ed_triage_scale_category")
+}
+
+// Insert-only: the latest row is the current category.
+model EdTriage {
+  id             String               @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  edCaseId       String               @map("ed_case_id") @db.Uuid
+  edCase         EdCase               @relation(fields: [edCaseId], references: [id])
+  category       EdTriageCategory
+  scaleVersionId String               @map("scale_version_id") @db.Uuid
+  scaleVersion   EdTriageScaleVersion @relation(fields: [scaleVersionId], references: [id])
+  chiefComplaint String               @map("chief_complaint") @db.VarChar(500)
+  triagedAt      DateTime             @default(now()) @map("triaged_at") @db.Timestamptz(6)
+  triagedById    String               @default(dbgenerated("his_current_user_id()")) @map("triaged_by_id") @db.Uuid
+  createdAt      DateTime             @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById    String               @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt      DateTime             @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById    String?              @map("updated_by_id") @db.Uuid
+
+  @@index([edCaseId, triagedAt])
+  @@map("ed_triage")
+}
+
+// Insert-only: who took the case and when. The first row is the take, a later one a take-over (with its reason).
+model EdDoctorAssignment {
+  id              String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  edCaseId        String   @map("ed_case_id") @db.Uuid
+  edCase          EdCase   @relation(fields: [edCaseId], references: [id])
+  doctorStaffId   String   @map("doctor_staff_id") @db.Uuid
+  doctor          Staff    @relation("EdAssignmentDoctor", fields: [doctorStaffId], references: [id])
+  previousStaffId String?  @map("previous_staff_id") @db.Uuid
+  previous        Staff?   @relation("EdAssignmentPrevious", fields: [previousStaffId], references: [id], onDelete: Restrict)
+  reason          String?  @db.VarChar(500)
+  assignedAt      DateTime @default(now()) @map("assigned_at") @db.Timestamptz(6)
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById     String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt       DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById     String?  @map("updated_by_id") @db.Uuid
+
+  @@index([edCaseId, assignedAt])
+  @@map("ed_doctor_assignment")
+}
+
+// Insert-only chart of what the nurse gave (or did not give), against a signed prescription line of the same encounter.
+model EdMedicationGiven {
+  id                 String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  edCaseId           String              @map("ed_case_id") @db.Uuid
+  edCase             EdCase              @relation(fields: [edCaseId], references: [id])
+  prescriptionLineId String              @map("prescription_line_id") @db.Uuid
+  prescriptionLine   PrescriptionLine    @relation(fields: [prescriptionLineId], references: [id])
+  outcome            EdMedicationOutcome
+  givenAt            DateTime            @map("given_at") @db.Timestamptz(6)
+  doseGiven          String?             @map("dose_given") @db.VarChar(60)
+  route              String?             @db.VarChar(12)
+  notGivenReason     String?             @map("not_given_reason") @db.VarChar(200)
+  recordedById       String              @default(dbgenerated("his_current_user_id()")) @map("recorded_by_id") @db.Uuid
+  recordedAt         DateTime            @default(now()) @map("recorded_at") @db.Timestamptz(6)
+  createdAt          DateTime            @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById        String              @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt          DateTime            @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById        String?             @map("updated_by_id") @db.Uuid
+
+  @@index([edCaseId, givenAt])
+  @@index([prescriptionLineId])
+  @@map("ed_medication_given")
+}
+
+// One per case; never changes once written.
+model EdDisposition {
+  id                     String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  edCaseId               String            @unique @map("ed_case_id") @db.Uuid
+  edCase                 EdCase            @relation(fields: [edCaseId], references: [id])
+  patientId              String            @map("patient_id") @db.Uuid
+  patient                Patient           @relation(fields: [patientId], references: [id])
+  kind                   EdDispositionKind
+  reason                 String            @db.VarChar(500)
+  disposedAt             DateTime          @default(now()) @map("disposed_at") @db.Timestamptz(6)
+  disposedById           String            @default(dbgenerated("his_current_user_id()")) @map("disposed_by_id") @db.Uuid
+  disposedByStaffId      String            @map("disposed_by_staff_id") @db.Uuid
+  disposedByStaff        Staff             @relation("EdDispositionDoctor", fields: [disposedByStaffId], references: [id])
+  ageYearsAtDisposition  Int               @map("age_years_at_disposition") @db.SmallInt
+  duesPaiseAtDisposition BigInt            @map("dues_paise_at_disposition")
+  duesStatus             EdDuesStatus      @map("dues_status")
+  admissionRequestId     String?           @unique @map("admission_request_id") @db.Uuid
+  admissionRequest       AdmissionRequest? @relation(fields: [admissionRequestId], references: [id], onDelete: Restrict)
+  opdReferralId          String?           @unique @map("opd_referral_id") @db.Uuid
+  opdReferral            OpdReferral?      @relation(fields: [opdReferralId], references: [id], onDelete: Restrict)
+  lamaSignedByName       String?           @map("lama_signed_by_name") @db.VarChar(100)
+  lamaSignedByRelation   String?           @map("lama_signed_by_relation") @db.VarChar(20)
+  lamaWitnessStaffId     String?           @map("lama_witness_staff_id") @db.Uuid
+  lamaWitness            Staff?            @relation("EdLamaWitness", fields: [lamaWitnessStaffId], references: [id], onDelete: Restrict)
+  deathAt                DateTime?         @map("death_at") @db.Timestamptz(6)
+  deathCause             String?           @map("death_cause") @db.VarChar(300)
+  broughtDead            Boolean?          @map("brought_dead")
+  referredTo             String?           @map("referred_to") @db.VarChar(200)
+  transport              String?           @db.VarChar(24)
+  createdAt              DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById            String            @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt              DateTime          @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById            String?           @map("updated_by_id") @db.Uuid
+
+  caseReview CaseReview? // slice 25: the review a LAMA, death or referral disposition opens
+
+  @@index([patientId])
+  @@map("ed_disposition")
+}
+
+// One per case: the nurse's hand-over and when the patient left. It sets ed_case.departed_at.
+model EdHandover {
+  id                  String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  edCaseId            String   @unique @map("ed_case_id") @db.Uuid
+  edCase              EdCase   @relation(fields: [edCaseId], references: [id])
+  departedAt          DateTime @map("departed_at") @db.Timestamptz(6)
+  handedOverById      String   @default(dbgenerated("his_current_user_id()")) @map("handed_over_by_id") @db.Uuid
+  handedOverByStaffId String   @map("handed_over_by_staff_id") @db.Uuid
+  handedOverByStaff   Staff    @relation("EdHandoverNurse", fields: [handedOverByStaffId], references: [id])
+  note                String?  @db.VarChar(500)
+  lamaFormSigned      Boolean  @default(false) @map("lama_form_signed")
+  createdAt           DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById         String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt           DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById         String?  @map("updated_by_id") @db.Uuid
+
+  @@map("ed_handover")
+}

@@ -1,0 +1,238 @@
+// Facilities (slice 33, Facilities 5): licences, statutory duties, the alerts and the calendar (docs/decisions/0037-housekeeping-waste-licences.md, E4 to E6). Hand-written SQL in migrations 20261229120000_facilities_compliance and 20261229121000_facilities_licence_kinds: the
+// CHECKs, the exclusion constraint that keeps the terms of one licence from overlapping, one open renewal per licence (partial unique), the guards (HIS41: a surrendered licence takes no term
+// or renewal, a term never changes, the owner is not EXITED, a duty's next due date is after its last done date, an alert is written once), the unique alert key, audit and grants.
+// The rules mirror shared/src/facilities-compliance-rules.js (the licence flags, nextDueOn, alertsToWrite).
+
+enum FacLicenceKind {
+  CLINICAL_ESTABLISHMENT
+  FIRE_SAFETY
+  POLLUTION_CONTROL
+  BIOMEDICAL_WASTE
+  RADIATION
+  DRUG
+  NDPS
+  PCPNDT
+  BLOOD_BANK
+  LIFT
+  FOOD_SAFETY
+  TRADE
+  OTHER
+
+  @@map("fac_licence_kind")
+}
+
+enum FacLicenceState {
+  ACTIVE
+  SURRENDERED
+
+  @@map("fac_licence_state")
+}
+
+enum FacRenewalStatus {
+  OPEN
+  RENEWED
+  ABANDONED
+
+  @@map("fac_renewal_status")
+}
+
+enum FacDutyKind {
+  INSPECTION
+  DRILL
+  TEST
+  RETURN
+  AUDIT
+  OTHER
+
+  @@map("fac_duty_kind")
+}
+
+enum FacDutyMode {
+  FROM_DONE
+  FIXED
+
+  @@map("fac_duty_mode")
+}
+
+enum FacAlertSubject {
+  LICENCE
+  DUTY
+
+  @@map("fac_alert_subject")
+}
+
+enum FacAlertThreshold {
+  LEAD
+  DAYS_30
+  DAYS_7
+  EXPIRED
+  OVERDUE
+
+  @@map("fac_alert_threshold")
+}
+
+// A licence, registration or certificate the hospital holds. Never deleted: surrendered with a reason.
+model FacLicence {
+  id                String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  kind              FacLicenceKind
+  name              String          @db.VarChar(120)
+  authority         String          @db.VarChar(120)
+  unitId            String?         @map("unit_id") @db.Uuid
+  unit              Unit?           @relation(fields: [unitId], references: [id])
+  assetId           String?         @map("asset_id") @db.Uuid
+  asset             FacAsset?       @relation(fields: [assetId], references: [id])
+  ownerId           String?         @map("owner_id") @db.Uuid
+  owner             Staff?          @relation("FacLicenceOwner", fields: [ownerId], references: [id])
+  leadDays          Int             @default(90) @map("lead_days")
+  state             FacLicenceState @default(ACTIVE)
+  surrenderedAt     DateTime?       @map("surrendered_at") @db.Timestamptz(6)
+  surrenderedById   String?         @map("surrendered_by_id") @db.Uuid
+  surrenderedBy     Staff?          @relation("FacLicenceSurrenderedBy", fields: [surrenderedById], references: [id])
+  surrenderReason   String?         @map("surrender_reason") @db.VarChar(300)
+  version           Int             @default(0)
+  createdAt         DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById       String          @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt         DateTime        @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById       String?         @map("updated_by_id") @db.Uuid
+
+  terms    FacLicenceTerm[]
+  renewals FacLicenceRenewal[]
+  alerts   FacComplianceAlert[]
+
+  @@index([ownerId])
+  @@index([state, kind])
+  @@map("fac_licence")
+}
+
+// One period of validity of a licence. Insert only. valid_until empty = no expiry (with a reason). Terms of one licence never overlap (exclusion constraint).
+model FacLicenceTerm {
+  id              String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  licenceId       String     @map("licence_id") @db.Uuid
+  licence         FacLicence @relation(fields: [licenceId], references: [id])
+  licenceNumber   String     @map("licence_number") @db.VarChar(80)
+  validFrom       DateTime   @map("valid_from") @db.Date
+  validUntil      DateTime?  @map("valid_until") @db.Date
+  noExpiryReason  String?    @map("no_expiry_reason") @db.VarChar(200)
+  filedAt         String     @map("filed_at") @db.VarChar(200)
+  recordedAt      DateTime   @default(now()) @map("recorded_at") @db.Timestamptz(6)
+  recordedById    String     @map("recorded_by_id") @db.Uuid
+  recordedBy      Staff      @relation("FacLicenceTermRecordedBy", fields: [recordedById], references: [id])
+  createdAt       DateTime   @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById     String     @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt       DateTime   @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById     String?    @map("updated_by_id") @db.Uuid
+
+  renewals FacLicenceRenewal[]
+
+  @@index([licenceId, validFrom])
+  @@map("fac_licence_term")
+}
+
+// A renewal of a licence: started with the application, then renewed (with the new term) or abandoned. At most one OPEN per licence.
+model FacLicenceRenewal {
+  id             String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  licenceId      String           @map("licence_id") @db.Uuid
+  licence        FacLicence       @relation(fields: [licenceId], references: [id])
+  status         FacRenewalStatus @default(OPEN)
+  appliedOn      DateTime         @map("applied_on") @db.Date
+  applicationRef String           @map("application_ref") @db.VarChar(80)
+  note           String?          @db.VarChar(500)
+  startedAt      DateTime         @default(now()) @map("started_at") @db.Timestamptz(6)
+  startedById    String           @map("started_by_id") @db.Uuid
+  startedBy      Staff            @relation("FacRenewalStartedBy", fields: [startedById], references: [id])
+  closedAt       DateTime?        @map("closed_at") @db.Timestamptz(6)
+  closedById     String?          @map("closed_by_id") @db.Uuid
+  closedBy       Staff?           @relation("FacRenewalClosedBy", fields: [closedById], references: [id])
+  abandonReason  String?          @map("abandon_reason") @db.VarChar(300)
+  termId         String?          @map("term_id") @db.Uuid
+  term           FacLicenceTerm?  @relation(fields: [termId], references: [id])
+  createdAt      DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById    String           @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt      DateTime         @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById    String?          @map("updated_by_id") @db.Uuid
+
+  @@index([licenceId])
+  @@unique([licenceId], map: "fac_licence_renewal_one_open", where: raw("status = 'OPEN'"))
+  @@map("fac_licence_renewal")
+}
+
+// A recurring or one-off statutory duty (an inspection, a drill, a test, a return, an audit). Never deleted: made inactive.
+model FacStatutoryDuty {
+  id                String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name              String      @db.VarChar(120)
+  kind              FacDutyKind
+  unitId            String?     @map("unit_id") @db.Uuid
+  unit              Unit?       @relation(fields: [unitId], references: [id])
+  assetId           String?     @map("asset_id") @db.Uuid
+  asset             FacAsset?   @relation(fields: [assetId], references: [id])
+  ownerId           String?     @map("owner_id") @db.Uuid
+  owner             Staff?      @relation("FacDutyOwner", fields: [ownerId], references: [id])
+  leadDays          Int         @default(30) @map("lead_days")
+  frequencyMonths   Int?        @map("frequency_months")
+  mode              FacDutyMode @default(FROM_DONE)
+  firstDueOn        DateTime    @map("first_due_on") @db.Date
+  dueOn             DateTime?   @map("due_on") @db.Date
+  dueSetAt          DateTime    @default(now()) @map("due_set_at") @db.Timestamptz(6)
+  active            Boolean     @default(true)
+  deactivatedAt     DateTime?   @map("deactivated_at") @db.Timestamptz(6)
+  deactivatedById   String?     @map("deactivated_by_id") @db.Uuid
+  deactivatedBy     Staff?      @relation("FacDutyDeactivatedBy", fields: [deactivatedById], references: [id])
+  deactivatedReason String?     @map("deactivated_reason") @db.VarChar(300)
+  version           Int         @default(0)
+  createdAt         DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById       String      @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt         DateTime    @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById       String?     @map("updated_by_id") @db.Uuid
+
+  done   FacStatutoryDone[]
+  alerts FacComplianceAlert[]
+
+  @@index([ownerId])
+  @@index([active, dueOn])
+  @@map("fac_statutory_duty")
+}
+
+// One record of a duty done. Insert only; written in the transaction that moves the duty's next due date.
+model FacStatutoryDone {
+  id           String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  dutyId       String           @map("duty_id") @db.Uuid
+  duty         FacStatutoryDuty @relation(fields: [dutyId], references: [id])
+  doneOn       DateTime         @map("done_on") @db.Date
+  reference    String           @db.VarChar(120)
+  note         String?          @db.VarChar(500)
+  filedAt      String?          @map("filed_at") @db.VarChar(200)
+  recordedAt   DateTime         @default(now()) @map("recorded_at") @db.Timestamptz(6)
+  recordedById String           @map("recorded_by_id") @db.Uuid
+  recordedBy   Staff            @relation("FacDutyDoneRecordedBy", fields: [recordedById], references: [id])
+  dueOnBefore  DateTime         @map("due_on_before") @db.Date
+  dueOnAfter   DateTime?        @map("due_on_after") @db.Date
+  createdAt    DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById  String           @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt    DateTime         @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById  String?          @map("updated_by_id") @db.Uuid
+
+  @@index([dutyId, doneOn])
+  @@map("fac_statutory_done")
+}
+
+// An alert the job facilities.compliance_alerts wrote: one per subject, due date and threshold. Insert only; whether it is still open is computed on read.
+model FacComplianceAlert {
+  id          String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  subjectKind FacAlertSubject   @map("subject_kind")
+  licenceId   String?           @map("licence_id") @db.Uuid
+  licence     FacLicence?       @relation(fields: [licenceId], references: [id])
+  dutyId      String?           @map("duty_id") @db.Uuid
+  duty        FacStatutoryDuty? @relation(fields: [dutyId], references: [id])
+  dueOn       DateTime          @map("due_on") @db.Date
+  threshold   FacAlertThreshold
+  raisedOn    DateTime          @map("raised_on") @db.Date
+  createdAt   DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String            @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime          @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?           @map("updated_by_id") @db.Uuid
+
+  @@index([raisedOn])
+  @@unique([licenceId, dueOn, threshold], map: "fac_compliance_alert_licence_key", where: raw("licence_id IS NOT NULL"))
+  @@unique([dutyId, dueOn, threshold], map: "fac_compliance_alert_duty_key", where: raw("duty_id IS NOT NULL"))
+  @@map("fac_compliance_alert")
+}

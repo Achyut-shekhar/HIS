@@ -1,0 +1,39 @@
+/* The ward medicine label (slice 20, M6): one small label per dispense line, printed from the screen's own copy by usePrint(). */
+.his-slip.his-med-label {
+  max-width: 100mm;
+  padding: 3mm;
+  margin-bottom: 4mm;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+.his-med-label-name {
+  font-size: 12pt;
+  font-weight: 800;
+}
+
+.his-med-label-drug {
+  font-size: 11pt;
+  font-weight: 700;
+}
+
+.his-med-label-line {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1mm 4mm;
+  font-size: 9.5pt;
+}
+
+.his-med-label-alert {
+  display: inline-block;
+  padding: 0 2mm;
+  border: 2px solid #000;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+}
+
+.his-med-label-code {
+  text-align: center;
+  font-size: 9pt;
+  letter-spacing: 0.12em;
+}

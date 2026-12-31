@@ -1,0 +1,159 @@
+// Facilities (slice 32, Facilities 1 and 2): maintenance requests, their events, the one photo and the escalations. Hand-written SQL in migration 20261228110000_facilities_requests:
+// the CHECKs (the text lengths mirror the shared rules), the guards (HIS41: the request state machine and its separation rules, the events, the photo, the escalations), audit and grants.
+// The limit that applies to a request is NOT copied onto it: it is the priority's history row in force at raised_at (shared limitInForce), read by the queries.
+
+enum FacRequestState {
+  NEW
+  ASSIGNED
+  IN_PROGRESS
+  DONE
+  CLOSED
+  CANCELLED
+
+  @@map("fac_request_state")
+}
+
+enum FacRequestCategory {
+  ELECTRICAL
+  PLUMBING
+  CIVIL
+  CARPENTRY
+  AIR_CONDITIONING
+  LIFT
+  MEDICAL_GAS
+  BIOMEDICAL
+  OTHER
+
+  @@map("fac_request_category")
+}
+
+enum FacRequestEventKind {
+  RAISED
+  ASSIGNED
+  REASSIGNED
+  STARTED
+  WAITING_FOR_PARTS
+  PARTS_RECEIVED
+  WORK_DONE
+  SIGNED_OFF
+  NOT_FIXED
+  CLOSED_WITHOUT_SIGN_OFF
+  CANCELLED
+  PHOTO_ADDED
+  ESCALATED
+  BREAKDOWN_LOGGED
+
+  @@map("fac_request_event_kind")
+}
+
+enum FacOverdueKind {
+  NOT_ASSIGNED
+  NOT_DONE
+
+  @@map("fac_overdue_kind")
+}
+
+model FacRequest {
+  id                    String             @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  number                String             @unique @db.VarChar(20)
+  state                 FacRequestState    @default(NEW)
+  priority              FacPriority
+  suggestedPriority     FacPriority        @map("suggested_priority")
+  category              FacRequestCategory
+  unitId                String             @map("unit_id") @db.Uuid
+  unit                  Unit               @relation(fields: [unitId], references: [id])
+  place                 String             @db.VarChar(120)
+  description           String             @db.VarChar(1000)
+  assetId               String?            @map("asset_id") @db.Uuid
+  asset                 FacAsset?          @relation(fields: [assetId], references: [id])
+  raisedAt              DateTime           @default(now()) @map("raised_at") @db.Timestamptz(6)
+  raisedById            String             @map("raised_by_id") @db.Uuid
+  raisedBy              Staff              @relation("FacRequestRaisedBy", fields: [raisedById], references: [id])
+  assigneeId            String?            @map("assignee_id") @db.Uuid
+  assignee              Staff?             @relation("FacRequestAssignee", fields: [assigneeId], references: [id])
+  assignedAt            DateTime?          @map("assigned_at") @db.Timestamptz(6)
+  startedAt             DateTime?          @map("started_at") @db.Timestamptz(6)
+  waitingForPartsSince  DateTime?          @map("waiting_for_parts_since") @db.Timestamptz(6)
+  doneAt                DateTime?          @map("done_at") @db.Timestamptz(6)
+  doneById              String?            @map("done_by_id") @db.Uuid
+  doneBy                Staff?             @relation("FacRequestDoneBy", fields: [doneById], references: [id])
+  actionTaken           String?            @map("action_taken") @db.VarChar(1000)
+  partsNote             String?            @map("parts_note") @db.VarChar(500)
+  closedAt              DateTime?          @map("closed_at") @db.Timestamptz(6)
+  closedById            String?            @map("closed_by_id") @db.Uuid
+  closedBy              Staff?             @relation("FacRequestClosedBy", fields: [closedById], references: [id])
+  closedWithoutSignOff  Boolean            @default(false) @map("closed_without_sign_off")
+  reopenCount           Int                @default(0) @map("reopen_count")
+  version               Int                @default(0)
+  createdAt             DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById           String             @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt             DateTime           @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById           String?            @map("updated_by_id") @db.Uuid
+
+  events      FacRequestEvent[]
+  photo       FacRequestPhoto?
+  escalations FacRequestEscalation[]
+  breakdowns  FacBreakdown[]
+
+  @@index([state, raisedAt])
+  @@index([assigneeId, state])
+  @@index([raisedById, raisedAt])
+  @@index([unitId, state])
+  @@index([assetId, raisedAt])
+  @@map("fac_request")
+}
+
+// One row per step of a request (who, when, from, to, note). Insert only. by_id is null for the escalation job.
+model FacRequestEvent {
+  id          String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  requestId   String              @map("request_id") @db.Uuid
+  request     FacRequest          @relation(fields: [requestId], references: [id])
+  kind        FacRequestEventKind
+  at          DateTime            @default(now()) @db.Timestamptz(6)
+  byId        String?             @map("by_id") @db.Uuid
+  by          Staff?              @relation("FacRequestEventBy", fields: [byId], references: [id])
+  fromState   FacRequestState?    @map("from_state")
+  toState     FacRequestState?    @map("to_state")
+  note        String?             @db.VarChar(1000)
+  createdAt   DateTime            @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String              @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime            @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?             @map("updated_by_id") @db.Uuid
+
+  @@index([requestId, at])
+  @@map("fac_request_event")
+}
+
+// The request's one photo (E2a): the bytes are stored here only (never on disk), stripped of metadata before the insert. Audit mode stamp: the bytes never reach audit_event.
+model FacRequestPhoto {
+  id          String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  requestId   String     @unique @map("request_id") @db.Uuid
+  request     FacRequest @relation(fields: [requestId], references: [id])
+  mediaType   String     @map("media_type") @db.VarChar(20)
+  bytes       Bytes
+  byteSize    Int        @map("byte_size")
+  sha256      String     @db.Char(64)
+  createdAt   DateTime   @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String     @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime   @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?    @map("updated_by_id") @db.Uuid
+
+  @@map("fac_request_photo")
+}
+
+// At most one escalation per request and kind (the job writes them; a late request keeps its escalation in its history).
+model FacRequestEscalation {
+  id          String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  requestId   String         @map("request_id") @db.Uuid
+  request     FacRequest     @relation(fields: [requestId], references: [id])
+  kind        FacOverdueKind
+  escalatedAt DateTime       @default(now()) @map("escalated_at") @db.Timestamptz(6)
+  createdAt   DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String         @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime       @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?        @map("updated_by_id") @db.Uuid
+
+  @@unique([requestId, kind])
+  @@index([escalatedAt])
+  @@map("fac_request_escalation")
+}

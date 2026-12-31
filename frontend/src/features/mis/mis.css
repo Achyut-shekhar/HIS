@@ -1,0 +1,32 @@
+/* The printed digest (slice 36): the screen's own text on a full page, not a narrow slip. */
+.his-mis {
+  max-width: none;
+  border: none;
+}
+.his-mis table {
+  border-collapse: collapse;
+  width: 100%;
+  margin-bottom: 4mm;
+  font-size: 10pt;
+}
+.his-mis th,
+.his-mis td {
+  border: 1px solid #999;
+  padding: 1mm 2mm;
+  text-align: left;
+  vertical-align: top;
+}
+.his-mis h1 {
+  font-size: 16pt;
+}
+.his-mis h2 {
+  font-size: 12pt;
+  margin: 4mm 0 1mm;
+}
+.his-mis h3 {
+  font-size: 11pt;
+  margin: 3mm 0 1mm;
+}
+.his-mis p {
+  margin: 0 0 1mm;
+}

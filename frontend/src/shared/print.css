@@ -1,0 +1,19 @@
+/* Printing a dialog's secret (recovery codes): only the element marked
+   his-print-area is printed, nothing else on the screen. */
+@media print {
+  body * {
+    visibility: hidden;
+  }
+
+  .his-print-area,
+  .his-print-area * {
+    visibility: visible;
+  }
+
+  .his-print-area {
+    position: absolute;
+    top: 0;
+    left: 0;
+    border: none;
+  }
+}

@@ -1,0 +1,137 @@
+// The operation theatre (Phase 2 slice 22, docs/decisions/0026-ot.md): theatres, bookings, the pre-anaesthetic check and the procedure
+// consent (this file's first part); the case, the checklist, the records and the items used are added by the next parts of the slice.
+// Rules in SQL (migration ot_booking): guards in HIS30. Statuses and enums are text with CHECKs, like the ward tables.
+
+// A theatre of an OT unit (seeded by IT; adding theatres in the app is out of scope).
+model OtTheatre {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code        String   @unique @db.VarChar(20)
+  name        String   @db.VarChar(60)
+  unitId      String   @map("unit_id") @db.Uuid
+  unit        Unit     @relation(fields: [unitId], references: [id])
+  active      Boolean  @default(true)
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?  @map("updated_by_id") @db.Uuid
+
+  bookings OtBooking[]
+
+  @@map("ot_theatre")
+}
+
+// A booked operation (O3). Active = BOOKED, CONFIRMED or IN_PROGRESS: no two active bookings overlap in one theatre (exclusion constraint
+// on end_at, which the guard sets from start_at and duration_min). CONFIRMED only with a valid fit pre-anaesthetic check and a live consent.
+model OtBooking {
+  id                  String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  admissionId         String          @map("admission_id") @db.Uuid
+  admission           Admission       @relation(fields: [admissionId], references: [id])
+  patientId           String          @map("patient_id") @db.Uuid
+  patient             Patient         @relation(fields: [patientId], references: [id])
+  procedureServiceId  String          @map("procedure_service_id") @db.Uuid
+  procedureService    BillableService @relation(fields: [procedureServiceId], references: [id])
+  procedureText       String          @map("procedure_text") @db.VarChar(200)
+  side                String          @db.VarChar(14)
+  surgeonStaffId      String          @map("surgeon_staff_id") @db.Uuid
+  surgeon             Staff           @relation("OtBookingSurgeon", fields: [surgeonStaffId], references: [id])
+  assistantText       String?         @map("assistant_text") @db.VarChar(200)
+  anaesthetistStaffId String?         @map("anaesthetist_staff_id") @db.Uuid
+  anaesthetist        Staff?          @relation("OtBookingAnaesthetist", fields: [anaesthetistStaffId], references: [id])
+  plannedAnaesthesia  String?         @map("planned_anaesthesia") @db.VarChar(16)
+  theatreId           String          @map("theatre_id") @db.Uuid
+  theatre             OtTheatre       @relation(fields: [theatreId], references: [id])
+  startAt             DateTime        @map("start_at") @db.Timestamptz(6)
+  durationMin         Int             @map("duration_min")
+  endAt               DateTime        @map("end_at") @db.Timestamptz(6)
+  implantsNote        String?         @map("implants_note") @db.VarChar(300)
+  notes               String?         @db.VarChar(300)
+  status              String          @default("BOOKED") @db.VarChar(12)
+  cancelReason        String?         @map("cancel_reason") @db.VarChar(200)
+  cancelledAt         DateTime?       @map("cancelled_at") @db.Timestamptz(6)
+  cancelledById       String?         @map("cancelled_by_id") @db.Uuid
+  rescheduleReason    String?         @map("reschedule_reason") @db.VarChar(200)
+  version             Int             @default(0)
+  createdAt           DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById         String          @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt           DateTime        @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById         String?         @map("updated_by_id") @db.Uuid
+
+  implants OtBookingImplant[]
+  pacs     OtPac[]
+  consents OtProcedureConsent[]
+  case     OtCase?
+
+  @@index([admissionId, startAt])
+  @@index([theatreId, startAt])
+  @@index([patientId])
+  @@index([status, startAt])
+  @@map("ot_booking")
+}
+
+// The implants a booking says it needs (insert only, with the booking; IMPLANT items).
+model OtBookingImplant {
+  id          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  bookingId   String    @map("booking_id") @db.Uuid
+  booking     OtBooking @relation(fields: [bookingId], references: [id])
+  itemId      String    @map("item_id") @db.Uuid
+  item        DrugItem  @relation(fields: [itemId], references: [id])
+  quantity    Int
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?   @map("updated_by_id") @db.Uuid
+
+  @@unique([bookingId, itemId])
+  @@map("ot_booking_implant")
+}
+
+// A pre-anaesthetic check (O4): append-only versions per booking, the latest counts. Signed by the user who wrote the row (created_by_id), at signed_at.
+model OtPac {
+  id                 String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  bookingId          String    @map("booking_id") @db.Uuid
+  booking            OtBooking @relation(fields: [bookingId], references: [id])
+  version            Int
+  asaClass           String    @map("asa_class") @db.VarChar(3)
+  emergency          Boolean
+  mallampati         Int       @db.SmallInt
+  airwayNotes        String?   @map("airway_notes") @db.VarChar(300)
+  history            String    @db.VarChar(1000)
+  investigations     String?   @db.VarChar(500)
+  fitness            String    @db.VarChar(20)
+  conditions         String?   @db.VarChar(500)
+  fastingAdvice      String?   @map("fasting_advice") @db.VarChar(200)
+  plannedAnaesthesia String    @map("planned_anaesthesia") @db.VarChar(16)
+  signedAt           DateTime  @default(now()) @map("signed_at") @db.Timestamptz(6)
+  createdAt          DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById        String    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt          DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById        String?   @map("updated_by_id") @db.Uuid
+
+  @@unique([bookingId, version])
+  @@map("ot_pac")
+}
+
+// The procedure consent of a booking (O4; a new table, not an admission_consent kind: the live one is per booking, not per admission).
+model OtProcedureConsent {
+  id                  String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  bookingId           String    @map("booking_id") @db.Uuid
+  booking             OtBooking @relation(fields: [bookingId], references: [id])
+  formNo              String    @map("form_no") @db.VarChar(30)
+  signerKind          String    @map("signer_kind") @db.VarChar(10)
+  signerName          String?   @map("signer_name") @db.VarChar(100)
+  signerRelationship  String?   @map("signer_relationship") @db.VarChar(40)
+  signerPhone         String?   @map("signer_phone") @db.Char(10)
+  language            String    @db.VarChar(10)
+  signedAt            DateTime  @map("signed_at") @db.Timestamptz(6)
+  anaesthesiaIncluded Boolean   @map("anaesthesia_included")
+  voidedAt            DateTime? @map("voided_at") @db.Timestamptz(6)
+  voidedById          String?   @map("voided_by_id") @db.Uuid
+  voidReason          String?   @map("void_reason") @db.VarChar(200)
+  createdAt           DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById         String    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt           DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById         String?   @map("updated_by_id") @db.Uuid
+
+  @@unique([bookingId], map: "ot_procedure_consent_one_live", where: raw("voided_at IS NULL"))
+  @@map("ot_procedure_consent")
+}

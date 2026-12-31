@@ -1,0 +1,71 @@
+// Medico-legal cases (Phase 2 slice 14, E3, E5.7). Two tables with NO relation field pointing at them from any other model and
+// none from them to ed_case, unit or patient: an `include` from a case or a patient would skip the guard that reads them, so
+// only the emergency module's MLC repository reads them (its tests and ESLint hold that), and the database stands behind it
+// with FORCE ROW LEVEL SECURITY (migration emergency_mlc). Their ties to the case and unit are checked by triggers, not by
+// foreign keys (a foreign key needs the Prisma back-relation this file must not have). The patient is the case's: there is
+// no patient_id column to merge.
+
+enum MlcNature {
+  ROAD_TRAFFIC
+  ASSAULT
+  BURNS
+  POISONING
+  FALL
+  HANGING
+  SEXUAL_ASSAULT
+  ANIMAL_BITE
+  OTHER
+
+  @@map("mlc_nature")
+}
+
+enum MlcIntimationMode {
+  PHONE
+  IN_PERSON
+  WRITTEN
+
+  @@map("mlc_intimation_mode")
+}
+
+// One per emergency case, written when the doctor marks the case; the number is gap-free per financial year.
+model MlcRecord {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  mlcNo       String   @unique @map("mlc_no") @db.VarChar(20)
+  edCaseId    String   @unique @map("ed_case_id") @db.Uuid
+  unitId      String   @map("unit_id") @db.Uuid
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?  @map("updated_by_id") @db.Uuid
+
+  versions MlcRecordVersion[]
+
+  @@index([unitId, createdAt])
+  @@map("mlc_record")
+}
+
+// Insert-only: each update of the details is a new version; the latest is current.
+model MlcRecordVersion {
+  id              String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  mlcRecordId     String            @map("mlc_record_id") @db.Uuid
+  mlcRecord       MlcRecord         @relation(fields: [mlcRecordId], references: [id])
+  versionNo       Int               @map("version_no")
+  nature          MlcNature
+  historyAsTold   String            @map("history_as_told") @db.VarChar(4000)
+  injuriesNoted   String            @map("injuries_noted") @db.VarChar(4000)
+  policeStation   String            @map("police_station") @db.VarChar(100)
+  intimatedAt     DateTime          @map("intimated_at") @db.Timestamptz(6)
+  intimationMode  MlcIntimationMode @map("intimation_mode")
+  officerName     String?           @map("officer_name") @db.VarChar(100)
+  gdEntryNo       String?           @map("gd_entry_no") @db.VarChar(40)
+  broughtByPolice Boolean           @map("brought_by_police")
+  recordedById    String            @default(dbgenerated("his_current_user_id()")) @map("recorded_by_id") @db.Uuid
+  recordedAt      DateTime          @default(now()) @map("recorded_at") @db.Timestamptz(6)
+  createdAt       DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById     String            @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt       DateTime          @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById     String?           @map("updated_by_id") @db.Uuid
+
+  @@unique([mlcRecordId, versionNo])
+  @@map("mlc_record_version")
+}

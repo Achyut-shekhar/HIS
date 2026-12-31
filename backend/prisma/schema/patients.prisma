@@ -1,0 +1,396 @@
+// Patients: the people the hospital treats. Rows are never deleted. A duplicate is
+// merged later: the loser becomes MERGED with mergedIntoId and keeps its UHID.
+// name_key is derived by trigger patient_before_write; code never sets it.
+// The UHID is a printed label, never a credential.
+// Every column that references patient(id) needs an entry in PATIENT_MERGE_RULES
+// (src/modules/patients/merge-rules.js); a test fails on any that is missing.
+// A new patient column needs an explicit decision on his_app UPDATE and his_report grants.
+
+enum PatientSex {
+  FEMALE
+  MALE
+  OTHER
+  UNKNOWN // only while is_unknown (an emergency arrival nobody could name)
+
+  @@map("patient_sex")
+}
+
+enum PatientStatus {
+  ACTIVE
+  MERGED // set only by the merge slice
+
+  @@map("patient_status")
+}
+
+enum PatientRelation {
+  FATHER // S/o, D/o (C/o when sex is OTHER)
+  MOTHER
+  HUSBAND // W/o
+  WIFE // H/o
+  GUARDIAN // C/o
+
+  @@map("patient_relation")
+}
+
+enum PatientIdentifierKind {
+  LEGACY_MRN // ABHA_NUMBER / ABHA_ADDRESS arrive with ABDM verification
+
+  @@map("patient_identifier_kind")
+}
+
+enum PatientDuplicateBand {
+  LIKELY
+  POSSIBLE
+
+  @@map("patient_duplicate_band")
+}
+
+enum PatientNotDuplicateReason {
+  DIFFERENT_RELATIVE
+  DIFFERENT_BIRTH_DATE
+  FAMILY_MEMBER
+  TWIN
+  OTHER // note required
+
+  @@map("patient_not_duplicate_reason")
+}
+
+enum PatientChangeReason {
+  SPELLING_CORRECTION
+  ENTRY_ERROR
+  DOCUMENT_SEEN
+  NAME_CHANGE
+  CONTACT_UPDATE
+  OTHER // note required
+  IDENTIFIED // an unknown emergency patient was identified (slice 14); written only by POST /patients/:id/identify
+
+  @@map("patient_change_reason")
+}
+
+model Patient {
+  id                 String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  uhid               String           @unique @db.Char(11) // 10 CSPRNG digits + Verhoeff; no UPDATE grant
+  status             PatientStatus    @default(ACTIVE)
+  mergedIntoId       String?          @map("merged_into_id") @db.Uuid
+  mergedInto         Patient?         @relation("PatientMerge", fields: [mergedIntoId], references: [id])
+  mergedFrom         Patient[]        @relation("PatientMerge")
+  fullName           String           @map("full_name") @db.VarChar(100)
+  nameKey            String           @default("") @map("name_key") // trigger
+  sex                PatientSex
+  birthDate          DateTime         @map("birth_date") @db.Date // YYYY-MM-DD in the API
+  birthDateEstimated Boolean          @map("birth_date_estimated") // entered as an age
+  isUnknown          Boolean          @default(false) @map("is_unknown") // slice 14: an unidentified emergency patient
+  mobile             String?          @db.Char(10) // families share phones: never unique
+  relativeRelation   PatientRelation? @map("relative_relation")
+  relativeName       String?          @map("relative_name") @db.VarChar(100)
+  relativePhone      String?          @map("relative_phone") @db.Char(10)
+  email              String?          @db.VarChar(254)
+  addressLine        String?          @map("address_line") @db.VarChar(200)
+  cityOrVillage      String?          @map("city_or_village") @db.VarChar(100)
+  pinCode            String?          @map("pin_code") @db.Char(6)
+  deceasedAt         DateTime?        @map("deceased_at") @db.Timestamptz(6) // slice 25 (E10): the time of death; set by an inpatient or emergency death, cleared only by the death void
+  deceasedSource     String?          @map("deceased_source") @db.VarChar(15) // INPATIENT_DEATH or ED_DEATH
+  deceasedSourceId   String?          @map("deceased_source_id") @db.Uuid // the end record or the emergency disposition
+  version            Int              @default(0)
+  createdAt          DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById        String           @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt          DateTime         @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById        String?          @map("updated_by_id") @db.Uuid
+
+  identifiers          PatientIdentifier[]
+  revisions            PatientRevision[]
+  decisionsAsNew       PatientDuplicateDecision[] @relation("DecisionNewPatient")
+  decisionsAsCandidate PatientDuplicateDecision[] @relation("DecisionCandidate")
+
+  // OPD visits and their bills (merge rule: frozen, read through merged_into_id).
+  encounters            Encounter[]
+  charges               Charge[]
+  chargeExceptions      ChargeException[]
+  clinicalOrders        ClinicalOrder[]
+  ipRoundNotes          IpRoundNote[]
+  ipObservations        IpObservation[]
+  ipFluidEntries        IpFluidEntry[]
+  ipIcuObservations     IpIcuObservation[]
+  ipDeviceEpisodes      IpDeviceEpisode[]
+  ipDischargeAdvice     IpDischargeAdvice[]
+  ipSummaryVersions     IpDischargeSummaryVersion[]
+  ipDischargeClearances IpDischargeClearance[]
+  ipGatePasses          IpGatePass[]
+  admissionEnds         AdmissionEnd[]
+
+  ipEndRecords         IpEndRecord[]
+  caseReviews          CaseReview[]
+  alerts               Alert[] // slice 34
+  qaIncidents          QaIncident[] // slice 34
+  feedbackLinks        QaFeedbackLink[] // slice 35
+  feedbackResponses    QaFeedbackResponse[] // slice 35
+  qaComplaints         QaComplaint[] // slice 35
+  mrdCharts            MrdChart[] // slice 26
+  recordReleases       RecordRelease[] // slice 26
+  ipRiskAssessments    IpRiskAssessment[]
+  ipHandoverNotes      IpHandoverNote[]
+  ipDietOrders         IpDietOrder[]
+  otBookings           OtBooking[]
+  otCases              OtCase[]
+  ipMedOrders          IpMedOrder[]
+  ipMedAdministrations IpMedAdministration[]
+  ipDispenses          IpDispense[]
+  ipMedReturns         IpMedReturn[]
+  chargeCredits        ChargeCredit[]
+  orderItems           ClinicalOrderItem[]
+  prescriptions        Prescription[]
+  prescriptionLines    PrescriptionLine[]
+  dispenses            Dispense[]
+  labSamples           LabSample[]
+  labResults           LabResult[]
+  labCriticals         LabCriticalEntry[]
+  radBookings          RadBooking[]
+  radCriticals         RadCriticalEntry[]
+  h1Register           H1Register[]          @relation("H1RegisterPatient")
+  narcoticRegister     NarcoticRegister[]    @relation("NarcoticRegisterPatient")
+  receipts             Receipt[]
+
+  // Visit outcomes, referrals and admission requests (slice 7; merge rule: frozen, they follow the visit).
+  visitOutcomes     VisitOutcome[]
+  opdReferrals      OpdReferral[]
+  opdAppointments   OpdAppointment[]
+  admissionRequests AdmissionRequest[]
+
+  // Portal admissions (slice 16; merge rule: frozen).
+  admissions Admission[]
+
+  // Emergency cases and their dispositions (slice 14; merge rule: frozen).
+  edCases        EdCase[]
+  edDispositions EdDisposition[]
+
+  // Allergies (slice 4; merge rule: repoint to surviving patient).
+  allergies    PatientAllergy[]
+  allergyState PatientAllergyState?
+
+  // Patient merge (slice 15; merge rule: frozen, a merge record and its proposal stay as written).
+  mergesAsSurvivor       PatientMerge[]            @relation("MergeSurvivor")
+  mergesAsMerged         PatientMerge[]            @relation("MergeMerged")
+  mergeProposalsSurvivor PatientMergeProposal[]    @relation("ProposalSurvivor")
+  mergeProposalsMerged   PatientMergeProposal[]    @relation("ProposalMerged")
+  ipBills                IpBill[]
+  ipDischargeCredits     IpDischargeCredit[]
+  ipPayerChanges         IpPayerChange[] // slice 27
+  ipAdmissionPackages    IpAdmissionPackage[]
+  ipPackageChanges       IpPackageChange[]
+  insCases               InsCase[]
+  ipConcessions          IpConcession[]
+  nonFormularyUses       PharmacyNonFormularyUse[] // slice 29
+
+  @@index([mobile])
+  @@index([mergedIntoId])
+  @@index([nameKey(ops: raw("gin_trgm_ops"))], type: Gin, map: "patient_name_key_trgm_idx")
+  @@map("patient")
+}
+
+// Numbers from outside this system. Revoked, never deleted; an active value belongs
+// to one patient. Revoking is the (deferred) identifiers feature.
+model PatientIdentifier {
+  id            String                @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  patientId     String                @map("patient_id") @db.Uuid
+  patient       Patient               @relation(fields: [patientId], references: [id])
+  kind          PatientIdentifierKind
+  value         String                @db.VarChar(32) // upper case, no spaces
+  revokedAt     DateTime?             @map("revoked_at") @db.Timestamptz(6)
+  revokedReason String?               @map("revoked_reason") @db.VarChar(200)
+  version       Int                   @default(0)
+  createdAt     DateTime              @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String                @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime              @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?               @map("updated_by_id") @db.Uuid
+
+  @@unique([kind, value], map: "patient_identifier_active_unique", where: raw("revoked_at IS NULL"))
+  @@index([patientId])
+  @@map("patient_identifier")
+}
+
+// A clerk's "not the same person" on a suggested duplicate. Insert-only: the labelled
+// pairs for measuring the scorer, and input to the merge slice's review queue.
+model PatientDuplicateDecision {
+  id            String                    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  patientId     String                    @map("patient_id") @db.Uuid // newly registered
+  patient       Patient                   @relation("DecisionNewPatient", fields: [patientId], references: [id])
+  candidateId   String                    @map("candidate_id") @db.Uuid // existing, judged different
+  candidate     Patient                   @relation("DecisionCandidate", fields: [candidateId], references: [id])
+  band          PatientDuplicateBand
+  score         Int                       @db.SmallInt
+  scorerVersion Int                       @map("scorer_version") @db.SmallInt
+  reasons       String[] // scorer reason codes, never values
+  clerkReason   PatientNotDuplicateReason @map("clerk_reason")
+  note          String?                   @db.VarChar(200)
+  createdAt     DateTime                  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String                    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime                  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?                   @map("updated_by_id") @db.Uuid
+
+  @@unique([patientId, candidateId])
+  @@index([candidateId])
+  @@map("patient_duplicate_decision")
+}
+
+// Previous values of each demographic edit, with the reason. Insert-only.
+model PatientRevision {
+  id            String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  patientId     String              @map("patient_id") @db.Uuid
+  patient       Patient             @relation(fields: [patientId], references: [id])
+  fromVersion   Int                 @map("from_version")
+  changedFields String[]            @map("changed_fields")
+  previous      Json // old values of the changed fields only
+  reason        PatientChangeReason
+  note          String?             @db.VarChar(200)
+  createdAt     DateTime            @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String              @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime            @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?             @map("updated_by_id") @db.Uuid
+
+  @@unique([patientId, fromVersion])
+  @@map("patient_revision")
+}
+
+// ---- Allergies (Phase 1 slice 4, C4)
+
+enum PatientAllergySeverity {
+  MILD
+  MODERATE
+  SEVERE
+  UNKNOWN
+
+  @@map("patient_allergy_severity")
+}
+
+enum PatientAllergyStatus {
+  ACTIVE
+  ENTERED_IN_ERROR
+
+  @@map("patient_allergy_status")
+}
+
+enum PatientAllergyStateKind {
+  UNKNOWN
+  NONE_KNOWN
+  HAS_ALLERGIES
+
+  @@map("patient_allergy_state_kind")
+}
+
+model PatientAllergy {
+  id          String                 @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  patientId   String                 @map("patient_id") @db.Uuid
+  patient     Patient                @relation(fields: [patientId], references: [id])
+  substance   String                 @db.VarChar(100)
+  reaction    String?                @db.VarChar(200)
+  severity    PatientAllergySeverity
+  status      PatientAllergyStatus   @default(ACTIVE)
+  errorReason String?                @map("error_reason") @db.VarChar(200)
+  version     Int                    @default(0)
+  createdAt   DateTime               @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String                 @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime               @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?                @map("updated_by_id") @db.Uuid
+
+  @@index([patientId, status])
+  @@map("patient_allergy")
+}
+
+model PatientAllergyState {
+  patientId   String                  @id @map("patient_id") @db.Uuid
+  patient     Patient                 @relation(fields: [patientId], references: [id])
+  state       PatientAllergyStateKind @default(UNKNOWN)
+  version     Int                     @default(0)
+  createdAt   DateTime                @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String                  @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime                @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?                 @map("updated_by_id") @db.Uuid
+
+  @@map("patient_allergy_state")
+}
+
+// Patient merge (Phase 2 slice 15, docs/decisions/0019-patient-merge.md). The rules are SQL (migration patient_merge): HIS22
+// guards patient.status / merged_into_id, the repointed identifier and allergy rows, and any new row on a MERGED record.
+// The subject of a patients.merge approval request: what was proposed, frozen once written (insert-only).
+model PatientMergeProposal {
+  id                   String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  survivorId           String   @map("survivor_id") @db.Uuid
+  survivor             Patient  @relation("ProposalSurvivor", fields: [survivorId], references: [id])
+  mergedId             String   @map("merged_id") @db.Uuid
+  merged               Patient  @relation("ProposalMerged", fields: [mergedId], references: [id])
+  survivorVersion      Int      @map("survivor_version")
+  mergedVersion        Int      @map("merged_version")
+  reason               String   @db.VarChar(500)
+  acknowledgedWarnings String[] @map("acknowledged_warnings") // clash warning codes the proposer ticked
+  createdAt            DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById          String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt            DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById          String?  @map("updated_by_id") @db.Uuid
+
+  @@index([survivorId])
+  @@index([mergedId])
+  @@map("patient_merge_proposal")
+}
+
+// One applied merge; written only by the apply of an approved patients.merge request. The reversal columns are set once.
+model PatientMerge {
+  id                String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  survivorId        String    @map("survivor_id") @db.Uuid
+  survivor          Patient   @relation("MergeSurvivor", fields: [survivorId], references: [id])
+  mergedId          String    @map("merged_id") @db.Uuid
+  merged            Patient   @relation("MergeMerged", fields: [mergedId], references: [id])
+  reason            String    @db.VarChar(500)
+  mergeRequestId    String    @unique @map("merge_request_id") @db.Uuid // the approved approval_request (no foreign key: platform tables stay out of module models)
+  mergedAt          DateTime  @default(now()) @map("merged_at") @db.Timestamptz(6)
+  reversalRequestId String?   @unique @map("reversal_request_id") @db.Uuid
+  reversedAt        DateTime? @map("reversed_at") @db.Timestamptz(6)
+  reversalReason    String?   @map("reversal_reason") @db.VarChar(500)
+  version           Int       @default(0)
+  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById       String    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt         DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById       String?   @map("updated_by_id") @db.Uuid
+
+  movedRows        PatientMergeMovedRow[]
+  unmergeProposals PatientUnmergeProposal[]
+
+  @@unique([mergedId], map: "patient_merge_one_unreversed", where: raw("reversed_at IS NULL"))
+  @@index([survivorId])
+  @@index([mergedId])
+  @@map("patient_merge")
+}
+
+// One change a merge made, so the reversal can undo exactly it. Insert-only.
+model PatientMergeMovedRow {
+  id          String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  seq         BigInt       @default(autoincrement())
+  mergeId     String       @map("merge_id") @db.Uuid
+  merge       PatientMerge @relation(fields: [mergeId], references: [id])
+  tableName   String       @map("table_name") @db.VarChar(40)
+  rowId       String       @map("row_id") @db.Uuid
+  columnName  String       @map("column_name") @db.VarChar(40)
+  fromValue   String?      @map("from_value") @db.VarChar(40) // a patient id, or a state name
+  toValue     String?      @map("to_value") @db.VarChar(40)
+  createdAt   DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String       @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime     @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?      @map("updated_by_id") @db.Uuid
+
+  @@index([mergeId, seq])
+  @@map("patient_merge_moved_row")
+}
+
+// The subject of a patients.unmerge approval request: which merge, and why. Insert-only.
+model PatientUnmergeProposal {
+  id          String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  mergeId     String       @map("merge_id") @db.Uuid
+  merge       PatientMerge @relation(fields: [mergeId], references: [id])
+  reason      String       @db.VarChar(500)
+  createdAt   DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String       @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime     @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?      @map("updated_by_id") @db.Uuid
+
+  @@index([mergeId])
+  @@map("patient_unmerge_proposal")
+}

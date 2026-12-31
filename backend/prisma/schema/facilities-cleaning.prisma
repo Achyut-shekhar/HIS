@@ -1,0 +1,135 @@
+// Facilities (slice 33, Facilities 3): the area cleaning schedules and their rounds (docs/decisions/0037-housekeeping-waste-licences.md, E2). Hand-written SQL in migration 20261229100000_facilities_cleaning: the CHECKs, the
+// unique name per unit (an expression index), the unique round per slot and day, the guards (HIS41: the round state machine, the inspector is never the doer, MISSED only for an earlier
+// day, the redo round of a FAILED round, the window and the slot limits), audit and grants. The rules mirror shared/src/facilities-compliance-rules.js.
+
+enum FacRiskLevel {
+  HIGH
+  MODERATE
+  LOW
+
+  @@map("fac_risk_level")
+}
+
+enum FacCleanSlotKind {
+  ROUTINE
+  DEEP
+
+  @@map("fac_clean_slot_kind")
+}
+
+enum FacCleanRoundKind {
+  ROUTINE
+  DEEP
+  EXTRA
+  REDO
+
+  @@map("fac_clean_round_kind")
+}
+
+enum FacCleanRoundState {
+  DUE
+  DONE
+  PASSED
+  FAILED
+  MISSED
+  CANCELLED
+
+  @@map("fac_clean_round_state")
+}
+
+enum FacCleanUrgency {
+  URGENT
+  NORMAL
+
+  @@map("fac_clean_urgency")
+}
+
+// A place that is cleaned on a schedule (a ward's patient bays, a toilet). Never deleted: made inactive.
+model FacCleanArea {
+  id          String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  unitId      String       @map("unit_id") @db.Uuid
+  unit        Unit         @relation(fields: [unitId], references: [id])
+  name        String       @db.VarChar(80)
+  riskLevel   FacRiskLevel @map("risk_level")
+  active      Boolean      @default(true)
+  version     Int          @default(0)
+  createdAt   DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String       @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime     @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?      @map("updated_by_id") @db.Uuid
+
+  slots  FacCleanSlot[]
+  rounds FacCleanRound[]
+
+  @@index([unitId])
+  @@map("fac_clean_area")
+}
+
+// One scheduled cleaning of an area: a time of day, the days of the week (bit 0 Monday to bit 6 Sunday) and the window in which the round counts as on time. A slot makes its rounds from
+// starts_on (the day after it was added or made active again: FB3).
+model FacCleanSlot {
+  id            String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  areaId        String           @map("area_id") @db.Uuid
+  area          FacCleanArea     @relation(fields: [areaId], references: [id])
+  timeOfDay     String           @map("time_of_day") @db.VarChar(5)
+  kind          FacCleanSlotKind
+  weekdayMask   Int              @map("weekday_mask") @db.SmallInt
+  windowMinutes Int              @map("window_minutes")
+  active        Boolean          @default(true)
+  startsOn      DateTime         @map("starts_on") @db.Date
+  version       Int              @default(0)
+  createdAt     DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String           @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime         @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?          @map("updated_by_id") @db.Uuid
+
+  rounds FacCleanRound[]
+
+  @@index([areaId])
+  @@map("fac_clean_slot")
+}
+
+// One cleaning of an area on a day: made by the job from a slot (ROUTINE or DEEP), asked for (EXTRA) or made by a failed inspection (REDO, linked to the failed round). The done, inspection
+// and cancel fields are written once (the guard).
+model FacCleanRound {
+  id               String             @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  slotId           String?            @map("slot_id") @db.Uuid
+  slot             FacCleanSlot?      @relation(fields: [slotId], references: [id])
+  areaId           String             @map("area_id") @db.Uuid
+  area             FacCleanArea       @relation(fields: [areaId], references: [id])
+  kind             FacCleanRoundKind
+  state            FacCleanRoundState @default(DUE)
+  roundOn          DateTime           @map("round_on") @db.Date
+  dueAt            DateTime           @map("due_at") @db.Timestamptz(6)
+  windowMinutes    Int                @map("window_minutes")
+  doneAt           DateTime?          @map("done_at") @db.Timestamptz(6)
+  doneById         String?            @map("done_by_id") @db.Uuid
+  doneBy           Staff?             @relation("FacCleanRoundDoneBy", fields: [doneById], references: [id])
+  doneNote         String?            @map("done_note") @db.VarChar(300)
+  inspectedAt      DateTime?          @map("inspected_at") @db.Timestamptz(6)
+  inspectedById    String?            @map("inspected_by_id") @db.Uuid
+  inspectedBy      Staff?             @relation("FacCleanRoundInspectedBy", fields: [inspectedById], references: [id])
+  inspectionReason String?            @map("inspection_reason") @db.VarChar(300)
+  cancelledAt      DateTime?          @map("cancelled_at") @db.Timestamptz(6)
+  cancelledById    String?            @map("cancelled_by_id") @db.Uuid
+  cancelledBy      Staff?             @relation("FacCleanRoundCancelledBy", fields: [cancelledById], references: [id])
+  cancelReason     String?            @map("cancel_reason") @db.VarChar(300)
+  missedAt         DateTime?          @map("missed_at") @db.Timestamptz(6)
+  requestedAt      DateTime?          @map("requested_at") @db.Timestamptz(6)
+  requestedById    String?            @map("requested_by_id") @db.Uuid
+  requestedBy      Staff?             @relation("FacCleanRoundRequestedBy", fields: [requestedById], references: [id])
+  urgency          FacCleanUrgency?
+  requestReason    String?            @map("request_reason") @db.VarChar(300)
+  redoOfId         String?            @unique @map("redo_of_id") @db.Uuid
+  redoOf           FacCleanRound?     @relation("FacCleanRoundRedo", fields: [redoOfId], references: [id])
+  redoRound        FacCleanRound?     @relation("FacCleanRoundRedo")
+  createdAt        DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById      String             @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt        DateTime           @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById      String?            @map("updated_by_id") @db.Uuid
+
+  @@unique([slotId, roundOn])
+  @@index([roundOn, state])
+  @@index([areaId, roundOn])
+  @@map("fac_clean_round")
+}

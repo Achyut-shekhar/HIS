@@ -1,0 +1,155 @@
+// Feedback and complaints (Phase 2 slice 35, Quality and governance): the patient's feedback link (kept as a SHA-256 of the token, never the token), the response (online
+// through his_feedback_submit, or a paper form a member of staff entered), and the complaint with its insert-only timeline. Rules in SQL (migration feedback_complaints):
+// the guards raise HIS43 and mirror shared/src/feedback-rules.js. A string column with a CHECK stands where other slices use an enum.
+
+model QaFeedbackLink {
+  id            String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tokenHash     Bytes      @unique @map("token_hash") // SHA-256 of the token; the token is never stored
+  kind          String     @db.VarChar(10) // OPD_VISIT or DISCHARGE
+  encounterId   String?    @map("encounter_id") @db.Uuid
+  encounter     Encounter? @relation(fields: [encounterId], references: [id])
+  admissionId   String?    @map("admission_id") @db.Uuid
+  admission     Admission? @relation(fields: [admissionId], references: [id])
+  patientId     String     @map("patient_id") @db.Uuid
+  patient       Patient    @relation(fields: [patientId], references: [id])
+  departmentId  String     @map("department_id") @db.Uuid
+  department    Department @relation(fields: [departmentId], references: [id])
+  doctorStaffId String?    @map("doctor_staff_id") @db.Uuid
+  doctor        Staff?     @relation("QaFeedbackLinkDoctor", fields: [doctorStaffId], references: [id])
+  serviceDate   DateTime   @map("service_date") @db.Date
+  expiresOn     DateTime   @map("expires_on") @db.Date
+  status        String     @default("OPEN") @db.VarChar(4)
+  usedAt        DateTime?  @map("used_at") @db.Timestamptz(6)
+  voidedAt      DateTime?  @map("voided_at") @db.Timestamptz(6)
+  voidReason    String?    @map("void_reason") @db.VarChar(14)
+  madeByStaffId String     @map("made_by_staff_id") @db.Uuid
+  madeBy        Staff      @relation("QaFeedbackLinkMadeBy", fields: [madeByStaffId], references: [id])
+  madeAt        DateTime   @default(now()) @map("made_at") @db.Timestamptz(6)
+  createdAt     DateTime   @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String     @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime   @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?    @map("updated_by_id") @db.Uuid
+
+  response QaFeedbackResponse?
+
+  @@unique([encounterId], map: "qa_feedback_link_open_encounter", where: raw("((status)::text = 'OPEN'::text)")) // one OPEN link per visit
+  @@unique([admissionId], map: "qa_feedback_link_open_admission", where: raw("((status)::text = 'OPEN'::text)")) // one OPEN link per stay
+  @@index([patientId])
+  @@index([departmentId, madeAt])
+  @@map("qa_feedback_link")
+}
+
+model QaFeedbackResponse {
+  id               String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  linkId           String?         @unique @map("link_id") @db.Uuid // null for a paper form
+  link             QaFeedbackLink? @relation(fields: [linkId], references: [id])
+  kind             String          @db.VarChar(10)
+  encounterId      String?         @map("encounter_id") @db.Uuid
+  encounter        Encounter?      @relation(fields: [encounterId], references: [id])
+  admissionId      String?         @map("admission_id") @db.Uuid
+  admission        Admission?      @relation(fields: [admissionId], references: [id])
+  patientId        String          @map("patient_id") @db.Uuid
+  patient          Patient         @relation(fields: [patientId], references: [id])
+  departmentId     String          @map("department_id") @db.Uuid
+  department       Department      @relation(fields: [departmentId], references: [id])
+  doctorStaffId    String?         @map("doctor_staff_id") @db.Uuid
+  doctor           Staff?          @relation("QaFeedbackResponseDoctor", fields: [doctorStaffId], references: [id])
+  serviceDate      DateTime        @map("service_date") @db.Date
+  channel          String          @db.VarChar(6) // ONLINE or PAPER
+  overall          Int             @db.SmallInt
+  doctorCare       Int?            @map("doctor_care") @db.SmallInt
+  waitingTime      Int?            @map("waiting_time") @db.SmallInt
+  frontDesk        Int?            @map("front_desk") @db.SmallInt
+  cleanliness      Int?            @db.SmallInt
+  nursingCare      Int?            @map("nursing_care") @db.SmallInt
+  food             Int?            @db.SmallInt
+  billingDischarge Int?            @map("billing_discharge") @db.SmallInt
+  comment          String?         @db.VarChar(1000)
+  wantsContact     Boolean         @default(false) @map("wants_contact")
+  receivedOn       DateTime        @map("received_on") @db.Date
+  enteredById      String          @default(dbgenerated("his_current_user_id()")) @map("entered_by_id") @db.Uuid // the patient page's system user (ONLINE) or the staff login (PAPER)
+  createdAt        DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById      String          @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt        DateTime        @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById      String?         @map("updated_by_id") @db.Uuid
+
+  complaint QaComplaint?
+
+  @@unique([encounterId], map: "qa_feedback_response_encounter") // one response per visit
+  @@unique([admissionId], map: "qa_feedback_response_admission") // one response per stay
+  @@index([departmentId, receivedOn])
+  @@index([doctorStaffId, receivedOn])
+  @@index([patientId])
+  @@map("qa_feedback_response")
+}
+
+model QaComplaint {
+  id                 String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  number             String              @unique @db.VarChar(24) // CP-<FY>-<6+ digits>, series quality.complaint
+  source             String              @db.VarChar(12) // PATIENT_FORM, LOW_SCORE or RECORDED
+  receivedVia        String              @map("received_via") @db.VarChar(11)
+  departmentId       String              @map("department_id") @db.Uuid
+  department         Department          @relation(fields: [departmentId], references: [id])
+  patientId          String?             @map("patient_id") @db.Uuid
+  patient            Patient?            @relation(fields: [patientId], references: [id])
+  encounterId        String?             @map("encounter_id") @db.Uuid
+  encounter          Encounter?          @relation(fields: [encounterId], references: [id])
+  admissionId        String?             @map("admission_id") @db.Uuid
+  admission          Admission?          @relation(fields: [admissionId], references: [id])
+  responseId         String?             @unique @map("response_id") @db.Uuid
+  response           QaFeedbackResponse? @relation(fields: [responseId], references: [id])
+  category           String              @db.VarChar(16)
+  text               String              @db.VarChar(2000)
+  wantsContact       Boolean             @map("wants_contact")
+  contactNumber      String?             @map("contact_number") @db.VarChar(10)
+  recordedByStaffId  String?             @map("recorded_by_staff_id") @db.Uuid // the member of staff who recorded or entered it; null for the patient page
+  recordedBy         Staff?              @relation("QaComplaintRecordedBy", fields: [recordedByStaffId], references: [id])
+  receivedOn         DateTime            @map("received_on") @db.Date
+  replyDueOn         DateTime            @map("reply_due_on") @db.Date
+  status             String              @default("OPEN") @db.VarChar(9)
+  version            Int                 @default(0)
+  repliedAt          DateTime?           @map("replied_at") @db.Timestamptz(6)
+  repliedByStaffId   String?             @map("replied_by_staff_id") @db.Uuid
+  repliedBy          Staff?              @relation("QaComplaintRepliedBy", fields: [repliedByStaffId], references: [id])
+  replyMethod        String?             @map("reply_method") @db.VarChar(11)
+  replyText          String?             @map("reply_text") @db.VarChar(2000)
+  closedAt           DateTime?           @map("closed_at") @db.Timestamptz(6)
+  closedByStaffId    String?             @map("closed_by_staff_id") @db.Uuid
+  closedBy           Staff?              @relation("QaComplaintClosedBy", fields: [closedByStaffId], references: [id])
+  outcome            String?             @db.VarChar(13)
+  closeNote          String?             @map("close_note") @db.VarChar(1000)
+  withdrawnAt        DateTime?           @map("withdrawn_at") @db.Timestamptz(6)
+  withdrawnByStaffId String?             @map("withdrawn_by_staff_id") @db.Uuid
+  withdrawnBy        Staff?              @relation("QaComplaintWithdrawnBy", fields: [withdrawnByStaffId], references: [id])
+  withdrawnReason    String?             @map("withdrawn_reason") @db.VarChar(300)
+  createdAt          DateTime            @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById        String              @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt          DateTime            @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById        String?             @map("updated_by_id") @db.Uuid
+
+  events QaComplaintEvent[]
+
+  @@index([departmentId, status, replyDueOn])
+  @@index([status, replyDueOn])
+  @@index([receivedOn])
+  @@index([patientId])
+  @@map("qa_complaint")
+}
+
+model QaComplaintEvent {
+  id          String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  complaintId String      @map("complaint_id") @db.Uuid
+  complaint   QaComplaint @relation(fields: [complaintId], references: [id])
+  kind        String      @db.VarChar(14)
+  at          DateTime    @default(now()) @db.Timestamptz(6)
+  byStaffId   String?     @map("by_staff_id") @db.Uuid // null for what the patient page did
+  byStaff     Staff?      @relation("QaComplaintEventBy", fields: [byStaffId], references: [id])
+  note        String?     @db.VarChar(1000)
+  createdAt   DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String      @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime    @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?     @map("updated_by_id") @db.Uuid
+
+  @@index([complaintId, at])
+  @@map("qa_complaint_event")
+}

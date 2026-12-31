@@ -1,0 +1,753 @@
+// The pharmacy module (Phase 1 slice 6, docs/decisions/0009-e-prescription.md).
+// The formulary (a generic and the items sold under it) and the dose rules the
+// prescription check reads. Seeded for the demo; editing the formulary comes
+// with the dispensing slice. Dose rules are a versioned clinical master like
+// the vital ranges: a set is written whole, PROVISIONAL, and never changed
+// (rules in SQL, migration pharmacy_prescriptions_rules: HIS15).
+
+enum PharmacyDrugForm {
+  TABLET
+  CAPSULE
+  SYRUP
+  SUSPENSION
+  INJECTION
+  CREAM
+  OINTMENT
+  DROPS
+  INHALER
+  OTHER
+
+  @@map("pharmacy_drug_form")
+}
+
+enum PharmacyDoseUnit {
+  MG
+  MCG
+  G
+  ML
+  TABLET
+  CAPSULE
+  PUFF
+  DROP
+  APPLICATION
+  UNIT
+
+  @@map("pharmacy_dose_unit")
+}
+
+enum PharmacyRoute {
+  ORAL
+  IV
+  IM
+  SC
+  TOPICAL
+  INHALED
+  EYE
+  EAR
+  NASAL
+  RECTAL
+  SUBLINGUAL
+
+  @@map("pharmacy_route")
+}
+
+enum PharmacySchedule {
+  NONE
+  H
+  H1
+  X
+  NDPS
+
+  @@map("pharmacy_schedule")
+}
+
+enum PharmacyRuleSetStatus {
+  PROVISIONAL
+  APPROVED
+
+  @@map("pharmacy_rule_set_status")
+}
+
+model DrugGeneric {
+  id           String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name         String   @unique @db.VarChar(120)
+  allergyTerms String[] @map("allergy_terms") // lower case: the generic's name, its class, what an allergy list may call it
+  active       Boolean  @default(true)
+  highAlert    Boolean  @default(false) @map("high_alert") // slice 20: insulin, heparin, potassium chloride, morphine: a second pharmacist checks an inpatient order
+  essential    Boolean  @default(false) // slice 29 (E2): on the hospital's essential medicines list; set by a formulary change
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById  String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt    DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById  String?  @map("updated_by_id") @db.Uuid
+
+  items DrugItem[]
+  rules DoseRule[]
+
+  interactionsA DrugInteraction[] @relation("DrugInteractionA")
+  interactionsB DrugInteraction[] @relation("DrugInteractionB")
+  ipMedOrders   IpMedOrder[]
+
+  @@map("drug_generic")
+}
+
+model DrugItem {
+  id            String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code          String            @unique @db.VarChar(20)
+  kind          String            @default("DRUG") @db.VarChar(10) // slice 22 (O2): DRUG | CONSUMABLE | IMPLANT; the table keeps its name drug_item
+  serialTracked Boolean           @default(false) @map("serial_tracked") // IMPLANT only: every unit used has a serial number
+  unitWord      String?           @map("unit_word") @db.VarChar(20) // CONSUMABLE and IMPLANT: "piece", "pack"
+  genericId     String?           @map("generic_id") @db.Uuid // null only for a CONSUMABLE or IMPLANT (CHECK)
+  generic       DrugGeneric?      @relation(fields: [genericId], references: [id])
+  brandName     String?           @map("brand_name") @db.VarChar(120) // the name of a CONSUMABLE or IMPLANT
+  form          PharmacyDrugForm?
+  strength      String?           @db.VarChar(60)
+  doseUnit      PharmacyDoseUnit? @map("dose_unit")
+  defaultRoute  PharmacyRoute?    @map("default_route")
+  schedule      PharmacySchedule  @default(NONE)
+  inFormulary   Boolean           @default(true) @map("in_formulary")
+  active        Boolean           @default(true)
+  createdAt     DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String            @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime          @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?           @map("updated_by_id") @db.Uuid
+
+  prescriptionLines   PrescriptionLine[]
+  batches             DrugBatch[]
+  receiptLines        GoodsReceiptLine[]
+  dispenseLines       DispenseLine[]
+  bounces             DispenseBounce[]
+  h1Rows              H1Register[]                 @relation("H1RegisterItem")
+  narcoticRows        NarcoticRegister[]           @relation("NarcoticRegisterItem")
+  ipMedOrders         IpMedOrder[]
+  ipDispenseLines     IpDispenseLine[]
+  reorderLevels       PharmacyReorderLevel[] // slice 29
+  orderLines          PharmacyPurchaseOrderLine[] // slice 29, part 2 (purchase orders)
+  indentLines         PharmacyIndentLine[] // slice 29, part 3
+  issueRows           PharmacyIssueRow[]
+  countUnrecorded     PharmacyCountUnrecorded[]
+  rateContracts       PharmacyRateContract[]
+  rateContractChanges PharmacyRateContractChange[]
+  nonFormularyUses    PharmacyNonFormularyUse[]
+  otBookingImplants   OtBookingImplant[]
+  otItemUses          OtItemUse[]
+
+  @@index([genericId])
+  @@map("drug_item")
+}
+
+model DoseRuleSet {
+  id                String                @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  version           Int                   @unique
+  status            PharmacyRuleSetStatus @default(PROVISIONAL)
+  effectiveFrom     DateTime              @map("effective_from") @db.Date
+  note              String?               @db.VarChar(500)
+  // An APPROVED set names the approved pharmacy.formulary_change request that wrote it (HIS20); a PROVISIONAL (seed) set has none.
+  approvalRequestId String?               @unique @map("approval_request_id") @db.Uuid
+  createdAt         DateTime              @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById       String                @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt         DateTime              @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById       String?               @map("updated_by_id") @db.Uuid
+
+  rules         DoseRule[]
+  prescriptions Prescription[]
+
+  @@map("dose_rule_set")
+}
+
+model DoseRule {
+  id          String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  ruleSetId   String           @map("rule_set_id") @db.Uuid
+  ruleSet     DoseRuleSet      @relation(fields: [ruleSetId], references: [id])
+  genericId   String           @map("generic_id") @db.Uuid
+  generic     DrugGeneric      @relation(fields: [genericId], references: [id])
+  route       PharmacyRoute
+  doseUnit    PharmacyDoseUnit @map("dose_unit")
+  minSingle   Decimal          @map("min_single") @db.Decimal(10, 3)
+  maxSingle   Decimal          @map("max_single") @db.Decimal(10, 3)
+  maxDaily    Decimal          @map("max_daily") @db.Decimal(10, 3)
+  createdAt   DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String           @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime         @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?          @map("updated_by_id") @db.Uuid
+
+  prescriptionLines PrescriptionLine[]
+  ipMedOrders       IpMedOrder[]
+
+  // Adults (18+) only: a child never has a rule, so the check says NO_RULE.
+  @@unique([ruleSetId, genericId, route, doseUnit])
+  @@index([genericId])
+  @@map("dose_rule")
+}
+
+// ---- OPD dispensing (Phase 1 slice 8, docs/decisions/0011-opd-dispensing.md).
+// Stock moves only by a document: a goods receipt line (in) or a dispense line's batch
+// (out, and back when the dispense is cancelled), each through one stock_ledger row.
+// The ledger is append-only; stock_balance is changed only by the ledger's own trigger
+// and can never go below zero. Rules in SQL: migration opd_dispensing_rules (HIS17).
+
+enum PharmacyDispenseStatus {
+  PREPARED
+  HANDED_OVER
+  CANCELLED
+
+  @@map("pharmacy_dispense_status")
+}
+
+enum PharmacyBounceReason {
+  OUT_OF_STOCK
+  NOT_IN_FORMULARY
+  PATIENT_DECLINED
+  SUBSTITUTE_REFUSED
+
+  @@map("pharmacy_bounce_reason")
+}
+
+enum PharmacyLedgerReason {
+  RECEIPT // + a goods receipt line
+  DISPENSE // - a dispense line's batch
+  DISPENSE_CANCEL // + the same, when the dispense is cancelled
+  IP_DISPENSE // - a ward dispense line's batch (slice 20)
+  IP_DISPENSE_CANCEL // + the same, when the line is cancelled
+  IP_RETURN // + units checked back on the shelf into the line's batch (the return's id is the source)
+  OT_USE // - an OT item use line's batch, out of the OT store (slice 22)
+  OT_USE_CANCEL // + the same, when the line is cancelled before the case closes
+  ISSUE // - an issue row's batch out of the main store to a consuming unit (slice 29)
+  TRANSFER_OUT // - an issue row's batch out of the main store, or out of TRANSIT on receipt (slice 29)
+  TRANSFER_IN // + the same units into TRANSIT, or into the receiving store (slice 29)
+  ADJUSTMENT // +/- an approved stock adjustment line (slice 29)
+
+  @@map("pharmacy_ledger_reason")
+}
+
+model PharmacyStore {
+  id          String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code        String            @unique @db.VarChar(20)
+  name        String            @db.VarChar(80)
+  kind        PharmacyStoreKind // slice 29 (E1)
+  unitId      String?           @unique @map("unit_id") @db.Uuid // the unit the store sits on (null only for TRANSIT)
+  unit        Unit?             @relation(fields: [unitId], references: [id])
+  active      Boolean           @default(true)
+  createdAt   DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String            @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime          @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?           @map("updated_by_id") @db.Uuid
+
+  receipts    GoodsReceipt[]
+  ledger      StockLedger[]
+  balances    StockBalance[]
+  dispenses   Dispense[]
+  ipDispenses IpDispense[]
+
+  reorderLevels  PharmacyReorderLevel[] // slice 29
+  purchaseOrders PharmacyPurchaseOrder[] // slice 29, part 2
+  issuesTo       PharmacyIssue[] // slice 29, part 3
+  counts         PharmacyStockCount[]
+  adjustments    PharmacyStockAdjustment[]
+
+  @@map("pharmacy_store")
+}
+
+model Vendor {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name        String   @unique @db.VarChar(120)
+  gstin       String?  @db.VarChar(15)
+  active      Boolean  @default(true)
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?  @map("updated_by_id") @db.Uuid
+
+  receipts GoodsReceipt[]
+  facContracts FacAssetContract[] // slice 32: service contracts with this vendor
+
+  rateContracts       PharmacyRateContract[] // slice 29
+  purchaseOrders      PharmacyPurchaseOrder[] // slice 29, part 2
+  rateContractChanges PharmacyRateContractChange[]
+
+  @@map("vendor")
+}
+
+// A batch of an item: what its pack holds and costs. Never changes once written.
+model DrugBatch {
+  id            String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  itemId        String   @map("item_id") @db.Uuid
+  item          DrugItem @relation(fields: [itemId], references: [id])
+  batchNo       String   @map("batch_no") @db.VarChar(30)
+  expiryDate    DateTime @map("expiry_date") @db.Date
+  packSize      Int      @map("pack_size")
+  mrpPackPaise  BigInt   @map("mrp_pack_paise")
+  costPackPaise BigInt   @map("cost_pack_paise")
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?  @map("updated_by_id") @db.Uuid
+
+  receiptLines GoodsReceiptLine[]
+  ledger       StockLedger[]
+  balances     StockBalance[]
+  dispensed    DispenseLineBatch[]
+  ipLines      IpDispenseLine[]
+  otItemUses   OtItemUse[]
+
+  issueRows       PharmacyIssueRow[] // slice 29, part 3
+  countLines      PharmacyCountLine[]
+  adjustmentLines PharmacyAdjustmentLine[]
+
+  @@unique([itemId, batchNo], map: "drug_batch_item_batch_unique")
+  @@index([expiryDate])
+  @@map("drug_batch")
+}
+
+model GoodsReceipt {
+  id          String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  storeId     String        @map("store_id") @db.Uuid
+  store       PharmacyStore @relation(fields: [storeId], references: [id])
+  vendorId    String        @map("vendor_id") @db.Uuid
+  vendor      Vendor        @relation(fields: [vendorId], references: [id])
+  invoiceNo   String        @map("invoice_no") @db.VarChar(40)
+  invoiceDate DateTime      @map("invoice_date") @db.Date
+  receivedAt  DateTime      @default(now()) @map("received_at") @db.Timestamptz(6)
+  createdAt   DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String        @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid // who received it
+  updatedAt   DateTime      @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?       @map("updated_by_id") @db.Uuid
+
+  lines GoodsReceiptLine[]
+
+  // Slice 29, part 2 (E5): a receipt into the main store names the order it is against; a receipt without an order is the direct receipt into the OPD pharmacy or the OT store.
+  orderId      String?                @map("order_id") @db.Uuid
+  order        PharmacyPurchaseOrder? @relation(fields: [orderId], references: [id])
+  orderBatches PharmacyReceiptBatch[]
+
+  @@unique([vendorId, invoiceNo], map: "goods_receipt_invoice_unique")
+  @@index([receivedAt])
+  @@index([orderId])
+  @@map("goods_receipt")
+}
+
+model GoodsReceiptLine {
+  id            String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  receiptId     String       @map("receipt_id") @db.Uuid
+  receipt       GoodsReceipt @relation(fields: [receiptId], references: [id])
+  itemId        String       @map("item_id") @db.Uuid
+  item          DrugItem     @relation(fields: [itemId], references: [id])
+  batchId       String       @map("batch_id") @db.Uuid
+  batch         DrugBatch    @relation(fields: [batchId], references: [id])
+  quantity      Int
+  packSize      Int          @map("pack_size")
+  mrpPackPaise  BigInt       @map("mrp_pack_paise")
+  costPackPaise BigInt       @map("cost_pack_paise")
+  createdAt     DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String       @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime     @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?      @map("updated_by_id") @db.Uuid
+
+  receiptBatch PharmacyReceiptBatch? // slice 29, part 2
+
+  @@unique([receiptId, batchId], map: "goods_receipt_line_batch_unique")
+  @@index([batchId])
+  @@index([itemId])
+  @@map("goods_receipt_line")
+}
+
+// Append-only: one row per movement. reason RECEIPT: source_id is a goods_receipt_line;
+// DISPENSE and DISPENSE_CANCEL: a dispense_line_batch. A movement is written once
+// per source and reason (unique).
+model StockLedger {
+  id          String               @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  storeId     String               @map("store_id") @db.Uuid
+  store       PharmacyStore        @relation(fields: [storeId], references: [id])
+  batchId     String               @map("batch_id") @db.Uuid
+  batch       DrugBatch            @relation(fields: [batchId], references: [id])
+  quantity    Int // signed, never 0
+  reason      PharmacyLedgerReason
+  sourceId    String               @map("source_id") @db.Uuid
+  createdAt   DateTime             @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String               @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime             @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?              @map("updated_by_id") @db.Uuid
+
+  @@unique([reason, sourceId], map: "stock_ledger_source_unique")
+  @@index([storeId, batchId])
+  @@index([storeId, createdAt]) // slice 29: what a store used lately (usual use, formulary review)
+  @@map("stock_ledger")
+}
+
+// What is on the shelf, by store and batch: changed only by the ledger's trigger.
+model StockBalance {
+  storeId     String        @map("store_id") @db.Uuid
+  store       PharmacyStore @relation(fields: [storeId], references: [id])
+  batchId     String        @map("batch_id") @db.Uuid
+  batch       DrugBatch     @relation(fields: [batchId], references: [id])
+  onHand      Int           @map("on_hand")
+  createdAt   DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String        @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime      @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?       @map("updated_by_id") @db.Uuid
+
+  @@id([storeId, batchId])
+  @@index([batchId])
+  @@map("stock_balance")
+}
+
+model Dispense {
+  id             String                 @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  prescriptionId String                 @map("prescription_id") @db.Uuid
+  prescription   Prescription           @relation(fields: [prescriptionId], references: [id])
+  encounterId    String                 @map("encounter_id") @db.Uuid
+  encounter      Encounter              @relation(fields: [encounterId], references: [id])
+  patientId      String                 @map("patient_id") @db.Uuid
+  patient        Patient                @relation(fields: [patientId], references: [id])
+  storeId        String                 @map("store_id") @db.Uuid
+  store          PharmacyStore          @relation(fields: [storeId], references: [id])
+  status         PharmacyDispenseStatus @default(PREPARED)
+  preparedAt     DateTime               @default(now()) @map("prepared_at") @db.Timestamptz(6)
+  handedOverAt   DateTime?              @map("handed_over_at") @db.Timestamptz(6)
+  handedOverById String?                @map("handed_over_by_id") @db.Uuid
+  cancelledAt    DateTime?              @map("cancelled_at") @db.Timestamptz(6)
+  cancelledById  String?                @map("cancelled_by_id") @db.Uuid
+  cancelReason   String?                @map("cancel_reason") @db.VarChar(200)
+  version        Int                    @default(0)
+  createdAt      DateTime               @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById    String                 @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid // who prepared it
+  updatedAt      DateTime               @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById    String?                @map("updated_by_id") @db.Uuid
+
+  lines   DispenseLine[]
+  bounces DispenseBounce[]
+
+  // One active (not cancelled) dispense per prescription.
+  @@unique([prescriptionId], map: "dispense_one_active", where: raw("status <> 'CANCELLED'"))
+  @@index([status, preparedAt])
+  @@index([encounterId])
+  @@index([patientId])
+  @@index([storeId])
+  @@map("dispense")
+}
+
+model DispenseLine {
+  id                 String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  dispenseId         String           @map("dispense_id") @db.Uuid
+  dispense           Dispense         @relation(fields: [dispenseId], references: [id])
+  prescriptionLineId String           @map("prescription_line_id") @db.Uuid
+  prescriptionLine   PrescriptionLine @relation(fields: [prescriptionLineId], references: [id])
+  itemId             String           @map("item_id") @db.Uuid
+  item               DrugItem         @relation(fields: [itemId], references: [id])
+  quantity           Int
+  createdAt          DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById        String           @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt          DateTime         @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById        String?          @map("updated_by_id") @db.Uuid
+
+  batches DispenseLineBatch[]
+  h1Row   H1Register?
+  narcRow NarcoticRegister?
+
+  @@unique([dispenseId, prescriptionLineId], map: "dispense_line_unique")
+  @@index([prescriptionLineId])
+  @@index([itemId])
+  @@map("dispense_line")
+}
+
+model DispenseLineBatch {
+  id          String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  lineId      String       @map("line_id") @db.Uuid
+  line        DispenseLine @relation(fields: [lineId], references: [id])
+  batchId     String       @map("batch_id") @db.Uuid
+  batch       DrugBatch    @relation(fields: [batchId], references: [id])
+  quantity    Int
+  createdAt   DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String       @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime     @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?      @map("updated_by_id") @db.Uuid
+
+  @@unique([lineId, batchId], map: "dispense_line_batch_unique")
+  @@index([batchId])
+  @@map("dispense_line_batch")
+}
+
+model DispenseBounce {
+  id                 String               @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  dispenseId         String               @map("dispense_id") @db.Uuid
+  dispense           Dispense             @relation(fields: [dispenseId], references: [id])
+  prescriptionLineId String               @map("prescription_line_id") @db.Uuid
+  prescriptionLine   PrescriptionLine     @relation(fields: [prescriptionLineId], references: [id])
+  itemId             String               @map("item_id") @db.Uuid
+  item               DrugItem             @relation(fields: [itemId], references: [id])
+  reason             PharmacyBounceReason
+  note               String?              @db.VarChar(200)
+  prescriberStaffId  String               @map("prescriber_staff_id") @db.Uuid
+  prescriber         Staff                @relation(fields: [prescriberStaffId], references: [id])
+  createdAt          DateTime             @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById        String               @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt          DateTime             @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById        String?              @map("updated_by_id") @db.Uuid
+
+  @@unique([dispenseId, prescriptionLineId], map: "dispense_bounce_unique")
+  @@index([createdAt])
+  @@index([itemId])
+  @@index([prescriberStaffId])
+  @@index([prescriptionLineId])
+  @@map("dispense_bounce")
+}
+
+// The two registers: one row per dispensed line, written by the hand-over in the same
+// transaction; the database fills the row's facts from the dispense (the writer sends
+// only the line). Insert only. Names and numbers are kept as written then.
+model H1Register {
+  id                     String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  dispenseLineId         String?         @unique @map("dispense_line_id") @db.Uuid // an OPD line: exactly one of the two line ids is set (slice 20)
+  dispenseLine           DispenseLine?   @relation(fields: [dispenseLineId], references: [id])
+  ipDispenseLineId       String?         @unique @map("ip_dispense_line_id") @db.Uuid // a ward line (slice 20)
+  ipDispenseLine         IpDispenseLine? @relation(fields: [ipDispenseLineId], references: [id])
+  dispensedAt            DateTime        @map("dispensed_at") @db.Timestamptz(6)
+  patientId              String          @map("patient_id") @db.Uuid
+  patient                Patient         @relation("H1RegisterPatient", fields: [patientId], references: [id])
+  patientName            String          @map("patient_name") @db.VarChar(200)
+  uhid                   String          @db.VarChar(20)
+  prescriberStaffId      String          @map("prescriber_staff_id") @db.Uuid
+  prescriber             Staff           @relation("H1RegisterPrescriber", fields: [prescriberStaffId], references: [id])
+  prescriberName         String          @map("prescriber_name") @db.VarChar(200)
+  prescriberRegistration String          @map("prescriber_registration") @db.VarChar(40)
+  itemId                 String          @map("item_id") @db.Uuid
+  item                   DrugItem        @relation("H1RegisterItem", fields: [itemId], references: [id])
+  itemName               String          @map("item_name") @db.VarChar(200)
+  itemStrength           String          @map("item_strength") @db.VarChar(60)
+  batchNo                String          @map("batch_no") @db.VarChar(200)
+  quantity               Int
+  createdAt              DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById            String          @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid // dispensed by
+  updatedAt              DateTime        @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById            String?         @map("updated_by_id") @db.Uuid
+
+  @@index([dispensedAt])
+  @@index([patientId])
+  @@index([prescriberStaffId])
+  @@index([itemId])
+  @@map("h1_register")
+}
+
+model NarcoticRegister {
+  id                     String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  dispenseLineId         String?         @unique @map("dispense_line_id") @db.Uuid // an OPD line: exactly one of the two line ids is set (slice 20)
+  dispenseLine           DispenseLine?   @relation(fields: [dispenseLineId], references: [id])
+  ipDispenseLineId       String?         @unique @map("ip_dispense_line_id") @db.Uuid // a ward line (slice 20)
+  ipDispenseLine         IpDispenseLine? @relation(fields: [ipDispenseLineId], references: [id])
+  dispensedAt            DateTime        @map("dispensed_at") @db.Timestamptz(6)
+  patientId              String          @map("patient_id") @db.Uuid
+  patient                Patient         @relation("NarcoticRegisterPatient", fields: [patientId], references: [id])
+  patientName            String          @map("patient_name") @db.VarChar(200)
+  uhid                   String          @db.VarChar(20)
+  prescriberStaffId      String          @map("prescriber_staff_id") @db.Uuid
+  prescriber             Staff           @relation("NarcoticRegisterPrescriber", fields: [prescriberStaffId], references: [id])
+  prescriberName         String          @map("prescriber_name") @db.VarChar(200)
+  prescriberRegistration String          @map("prescriber_registration") @db.VarChar(40)
+  itemId                 String          @map("item_id") @db.Uuid
+  item                   DrugItem        @relation("NarcoticRegisterItem", fields: [itemId], references: [id])
+  itemName               String          @map("item_name") @db.VarChar(200)
+  itemStrength           String          @map("item_strength") @db.VarChar(60)
+  batchNo                String          @map("batch_no") @db.VarChar(200)
+  quantity               Int
+  createdAt              DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById            String          @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt              DateTime        @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById            String?         @map("updated_by_id") @db.Uuid
+
+  @@index([dispensedAt])
+  @@index([patientId])
+  @@index([prescriberStaffId])
+  @@index([itemId])
+  @@map("narcotic_register")
+}
+
+// ---- Inpatient medication (Phase 2 slice 20, docs/decisions/0024-medication-loop.md).
+// The interaction master, versioned like the dose rules: a set is written whole and never changed. Version 1 is PROVISIONAL
+// (five pairs, general pharmacology knowledge, not a cited source). Written by the owner (migration and drug_interaction_seed_v1);
+// his_app only reads it.
+enum DrugInteractionSeverity {
+  MAJOR
+  MODERATE
+
+  @@map("drug_interaction_severity")
+}
+
+model DrugInteractionSet {
+  id            String                @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  version       Int                   @unique
+  status        PharmacyRuleSetStatus @default(PROVISIONAL)
+  effectiveFrom DateTime              @map("effective_from") @db.Date
+  note          String?               @db.VarChar(500)
+  createdAt     DateTime              @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String                @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime              @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?               @map("updated_by_id") @db.Uuid
+
+  interactions DrugInteraction[]
+  orders       IpMedOrder[]
+
+  @@map("drug_interaction_set")
+}
+
+// One pair of generics (generic_a_id < generic_b_id, so a pair is stored once), its severity and one line of advice.
+model DrugInteraction {
+  id          String                  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  setId       String                  @map("set_id") @db.Uuid
+  set         DrugInteractionSet      @relation(fields: [setId], references: [id])
+  genericAId  String                  @map("generic_a_id") @db.Uuid
+  genericA    DrugGeneric             @relation("DrugInteractionA", fields: [genericAId], references: [id])
+  genericBId  String                  @map("generic_b_id") @db.Uuid
+  genericB    DrugGeneric             @relation("DrugInteractionB", fields: [genericBId], references: [id])
+  severity    DrugInteractionSeverity
+  advice      String                  @db.VarChar(200)
+  createdAt   DateTime                @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String                  @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime                @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?                 @map("updated_by_id") @db.Uuid
+
+  findings IpMedOrderInteraction[]
+
+  @@unique([setId, genericAId, genericBId])
+  @@index([genericAId])
+  @@index([genericBId])
+  @@map("drug_interaction")
+}
+
+// ---- Dispensing to the ward (Phase 2 slice 20, M6, M9). One ward dispense is for one admission and holds lines; each line takes its
+// units from ONE batch of the item, for one VERIFIED order, and carries a random label code (no patient data) the nurse scans at the
+// bedside. The header is insert-only; a line changes only to be cancelled (before any dose was charted from it). Stock moves through the
+// ledger (IP_DISPENSE, IP_DISPENSE_CANCEL), the money through one PHARMACY_IP_DISPENSE_LINE charge per line, never held for payment.
+model IpDispense {
+  id          String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  dispenseNo  String        @unique @map("dispense_no") @db.VarChar(20)
+  admissionId String        @map("admission_id") @db.Uuid
+  admission   Admission     @relation(fields: [admissionId], references: [id])
+  encounterId String        @map("encounter_id") @db.Uuid
+  encounter   Encounter     @relation(fields: [encounterId], references: [id])
+  patientId   String        @map("patient_id") @db.Uuid
+  patient     Patient       @relation(fields: [patientId], references: [id])
+  storeId     String        @map("store_id") @db.Uuid
+  store       PharmacyStore @relation(fields: [storeId], references: [id])
+  dispensedAt DateTime      @default(now()) @map("dispensed_at") @db.Timestamptz(6)
+  createdAt   DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String        @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid // dispensed by
+  updatedAt   DateTime      @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?       @map("updated_by_id") @db.Uuid
+
+  lines IpDispenseLine[]
+
+  @@index([admissionId])
+  @@index([patientId])
+  @@index([storeId])
+  @@map("ip_dispense")
+}
+
+model IpDispenseLine {
+  id            String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  dispenseId    String     @map("dispense_id") @db.Uuid
+  dispense      IpDispense @relation(fields: [dispenseId], references: [id])
+  orderId       String     @map("order_id") @db.Uuid
+  order         IpMedOrder @relation(fields: [orderId], references: [id])
+  itemId        String     @map("item_id") @db.Uuid
+  item          DrugItem   @relation(fields: [itemId], references: [id])
+  batchId       String     @map("batch_id") @db.Uuid
+  batch         DrugBatch  @relation(fields: [batchId], references: [id])
+  quantity      Int
+  labelCode     String     @unique @map("label_code") @db.VarChar(10)
+  cancelledAt   DateTime?  @map("cancelled_at") @db.Timestamptz(6)
+  cancelledById String?    @map("cancelled_by_id") @db.Uuid
+  cancelReason  String?    @map("cancel_reason") @db.VarChar(200)
+  version       Int        @default(0)
+  createdAt     DateTime   @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String     @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime   @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?    @map("updated_by_id") @db.Uuid
+
+  prints          IpMedLabelPrint[]
+  returns         IpMedReturn[]
+  administrations IpMedAdministration[]
+  h1Row           H1Register?
+  narcRow         NarcoticRegister?
+
+  @@index([orderId])
+  @@index([itemId])
+  @@index([batchId])
+  @@index([dispenseId])
+  @@map("ip_dispense_line")
+}
+
+// One row per printing of a line's label; the second and later are REPRINTs. Insert-only.
+model IpMedLabelPrint {
+  id          String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  lineId      String         @map("line_id") @db.Uuid
+  line        IpDispenseLine @relation(fields: [lineId], references: [id])
+  reprint     Boolean
+  printedAt   DateTime       @default(now()) @map("printed_at") @db.Timestamptz(6)
+  createdAt   DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String         @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime       @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?        @map("updated_by_id") @db.Uuid
+
+  @@index([lineId])
+  @@map("ip_med_label_print")
+}
+
+enum IpReturnReason {
+  ORDER_STOPPED
+  DISCHARGE
+  NOT_NEEDED
+  PATIENT_LEFT
+
+  @@map("ip_return_reason")
+}
+
+enum IpReturnStatus {
+  PENDING_CHECK
+  CHECKED
+
+  @@map("ip_return_status")
+}
+
+enum IpDiscardReason {
+  OPENED
+  DAMAGED
+  COLD_CHAIN_BROKEN
+  EXPIRED
+
+  @@map("ip_discard_reason")
+}
+
+// Unused medicines sent back from the ward (PH9): the nurse returns units of a label's line; the pharmacist checks them once: units
+// back on the shelf (IP_RETURN into the line's batch) and units discarded, adding up to the units returned. Every returned unit is
+// credited to the admission (charge_credit), at the line's batch price. The returner is created_by_id; the checker checked_by_id.
+model IpMedReturn {
+  id            String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  admissionId   String           @map("admission_id") @db.Uuid
+  admission     Admission        @relation(fields: [admissionId], references: [id])
+  encounterId   String           @map("encounter_id") @db.Uuid
+  encounter     Encounter        @relation(fields: [encounterId], references: [id])
+  patientId     String           @map("patient_id") @db.Uuid
+  patient       Patient          @relation(fields: [patientId], references: [id])
+  lineId        String           @map("line_id") @db.Uuid
+  line          IpDispenseLine   @relation(fields: [lineId], references: [id])
+  units         Int
+  reason        IpReturnReason
+  note          String?          @db.VarChar(200)
+  status        IpReturnStatus   @default(PENDING_CHECK)
+  restocked     Int?
+  discarded     Int?
+  discardReason IpDiscardReason? @map("discard_reason")
+  checkedAt     DateTime?        @map("checked_at") @db.Timestamptz(6)
+  checkedById   String?          @map("checked_by_id") @db.Uuid
+  version       Int              @default(0)
+  createdAt     DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String           @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime         @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?          @map("updated_by_id") @db.Uuid
+
+  credit ChargeCredit?
+
+  @@index([admissionId])
+  @@index([lineId])
+  @@index([status, createdAt])
+  @@map("ip_med_return")
+}

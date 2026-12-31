@@ -1,0 +1,127 @@
+// Facilities (slice 33, Facilities 4): biomedical waste (docs/decisions/0037-housekeeping-waste-licences.md, E3). Hand-written SQL in migration 20261229110000_facilities_waste: the CHECKs, the unique authorisation number, the
+// guards (HIS41: an entry never changes except to be voided once or handed over once, a handover and its lines never change except the operator's weight added once, the operator's authorisation
+// is valid on the handover date), the deferred constraint triggers that keep a handover's lines equal to the sums of the entries it took, audit and grants. The rules mirror
+// shared/src/facilities-compliance-rules.js (kgToGrams, the 48-hour flag, the 5% difference).
+
+enum FacWasteCategory {
+  YELLOW
+  RED
+  WHITE
+  BLUE
+
+  @@map("fac_waste_category")
+}
+
+// A transporter authorised by the pollution control board. Never deleted: made inactive.
+model FacWasteOperator {
+  id               String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name             String   @db.VarChar(120)
+  authorisationNo  String   @map("authorisation_no") @db.VarChar(60)
+  authorisedUntil  DateTime @map("authorised_until") @db.Date
+  phone            String?  @db.VarChar(24)
+  active           Boolean  @default(true)
+  version          Int      @default(0)
+  createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById      String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt        DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById      String?  @map("updated_by_id") @db.Uuid
+
+  handovers FacWasteHandover[]
+
+  @@map("fac_waste_operator")
+}
+
+// One handover of waiting entries to an operator. Insert only, except the operator's measured weight, which is added once.
+model FacWasteHandover {
+  id             String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  number         String           @unique @db.VarChar(20)
+  operatorId     String           @map("operator_id") @db.Uuid
+  operator       FacWasteOperator @relation(fields: [operatorId], references: [id])
+  handoverDate   DateTime         @map("handover_date") @db.Date
+  handedOverAt   DateTime         @default(now()) @map("handed_over_at") @db.Timestamptz(6)
+  handedOverById String           @map("handed_over_by_id") @db.Uuid
+  handedOverBy   Staff            @relation("FacWasteHandoverBy", fields: [handedOverById], references: [id])
+  vehicleNo      String           @map("vehicle_no") @db.VarChar(20)
+  collectorName  String           @map("collector_name") @db.VarChar(80)
+  manifestNo     String?          @map("manifest_no") @db.VarChar(60)
+  operatorGrams  Int?             @map("operator_grams")
+  createdAt      DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById    String           @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt      DateTime         @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById    String?          @map("updated_by_id") @db.Uuid
+
+  lines   FacWasteHandoverLine[]
+  entries FacWasteEntry[]
+  leftOut FacWasteLeftOut[]
+
+  @@index([operatorId])
+  @@index([handoverDate])
+  @@map("fac_waste_handover")
+}
+
+// One line per category of a handover: the bags and grams of the entries it took (checked against them at commit).
+model FacWasteHandoverLine {
+  id          String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  handoverId  String           @map("handover_id") @db.Uuid
+  handover    FacWasteHandover @relation(fields: [handoverId], references: [id])
+  category    FacWasteCategory
+  bags        Int
+  grams       Int
+  createdAt   DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String           @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime         @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?          @map("updated_by_id") @db.Uuid
+
+  @@unique([handoverId, category])
+  @@map("fac_waste_handover_line")
+}
+
+// One collection of bags of one category in one unit. Insert only; it is voided once (with the corrected entry linked) or handed over once, and never changes otherwise.
+model FacWasteEntry {
+  id           String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  unitId       String            @map("unit_id") @db.Uuid
+  unit         Unit              @relation(fields: [unitId], references: [id])
+  entryDate    DateTime          @map("entry_date") @db.Date
+  category     FacWasteCategory
+  bags         Int
+  grams        Int
+  recordedAt   DateTime          @default(now()) @map("recorded_at") @db.Timestamptz(6)
+  recordedById String            @map("recorded_by_id") @db.Uuid
+  recordedBy   Staff             @relation("FacWasteEntryRecordedBy", fields: [recordedById], references: [id])
+  voidedAt     DateTime?         @map("voided_at") @db.Timestamptz(6)
+  voidedById   String?           @map("voided_by_id") @db.Uuid
+  voidedBy     Staff?            @relation("FacWasteEntryVoidedBy", fields: [voidedById], references: [id])
+  voidReason   String?           @map("void_reason") @db.VarChar(300)
+  replacesId   String?           @unique @map("replaces_id") @db.Uuid
+  replaces     FacWasteEntry?    @relation("FacWasteEntryReplaces", fields: [replacesId], references: [id])
+  replacedBy   FacWasteEntry?    @relation("FacWasteEntryReplaces")
+  handoverId   String?           @map("handover_id") @db.Uuid
+  handover     FacWasteHandover? @relation(fields: [handoverId], references: [id])
+  createdAt    DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById  String            @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt    DateTime          @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById  String?           @map("updated_by_id") @db.Uuid
+
+  leftOut FacWasteLeftOut[]
+
+  @@index([unitId, entryDate])
+  @@index([handoverId])
+  @@map("fac_waste_entry")
+}
+
+// An entry the in-charge left out of a handover, with the reason (insert only; the entry stays waiting).
+model FacWasteLeftOut {
+  id          String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  handoverId  String           @map("handover_id") @db.Uuid
+  handover    FacWasteHandover @relation(fields: [handoverId], references: [id])
+  entryId     String           @map("entry_id") @db.Uuid
+  entry       FacWasteEntry    @relation(fields: [entryId], references: [id])
+  reason      String           @db.VarChar(300)
+  createdAt   DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String           @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime         @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?          @map("updated_by_id") @db.Uuid
+
+  @@unique([handoverId, entryId])
+  @@map("fac_waste_left_out")
+}

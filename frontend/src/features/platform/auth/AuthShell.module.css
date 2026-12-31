@@ -1,0 +1,187 @@
+/* The login screens' frame (AuthShell.jsx), in Graphic Era's colours
+   (theme.js, as AttendX): a white header with the logo over a gold rule, the
+   hospital photo, a white card edged in navy, a dark navy footer.
+
+   Narrow screens first: the photo is a band under the header, the card
+   overlaps its lower edge, the notes sit under the card. From 62em (Mantine's
+   md) the card sits on the photo's right, with the photo's caption and then
+   the notes on its left.
+
+   The photo is 1920x500, so it is never shown much taller than 500px (it would
+   blur): the band is at most 520px high.
+
+   Gold is only ever a border or a fill here, never text: as text on white it
+   is 1.8:1 (theme.js; theme.test.js scans this file for it). */
+
+.page {
+  --banner-h: 190px;
+  --navy: var(--mantine-color-navy-8);
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--mantine-color-gray-0);
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  gap: var(--mantine-spacing-md);
+  padding: 10px var(--mantine-spacing-md);
+  background: var(--mantine-color-white);
+  border-bottom: 3px solid var(--mantine-color-gold-6);
+}
+
+.logo {
+  display: block;
+  height: 40px;
+  width: auto;
+}
+
+.lockup {
+  display: none;
+  padding-left: var(--mantine-spacing-md);
+  border-left: 1px solid var(--mantine-color-gray-3);
+}
+
+.banner {
+  position: relative;
+  height: var(--banner-h);
+  background-color: #a9c8e4; /* the photo's sky, until the photo loads */
+  background-repeat: no-repeat;
+  background-size: cover;
+  background-position: 28% 30%; /* keeps the building in view as the band narrows */
+}
+
+/* Dark at the bottom, under the caption; clear at the top, for the sky. */
+.banner::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(to top, rgb(19 21 64 / 0.85) 0%, rgb(19 21 64 / 0.4) 35%, rgb(19 21 64 / 0) 65%);
+}
+
+.content {
+  position: relative; /* above the photo's shading */
+  flex: 1;
+  width: 100%;
+  max-width: 1200px;
+  margin: -56px auto 0;
+  padding: 0 var(--mantine-spacing-md) var(--mantine-spacing-xl);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  row-gap: var(--mantine-spacing-xl);
+  justify-items: center;
+  align-content: start;
+}
+
+.caption {
+  display: none;
+}
+
+.place {
+  margin: 0;
+  font-size: 2rem;
+  font-weight: 800;
+  line-height: 1.15;
+  letter-spacing: 0.01em;
+}
+
+.town {
+  margin: 4px 0 0;
+  font-size: var(--mantine-font-size-md);
+}
+
+.card {
+  width: 100%;
+  max-width: 440px;
+  background: var(--mantine-color-white);
+  border: 1px solid var(--mantine-color-gray-3);
+  border-top: 4px solid var(--mantine-color-navy-6);
+}
+
+.notes {
+  width: 100%;
+  max-width: 440px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: var(--mantine-spacing-md);
+}
+
+.note {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--mantine-spacing-sm);
+}
+
+.footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px var(--mantine-spacing-md);
+  padding: 12px var(--mantine-spacing-md);
+  background: var(--navy);
+  color: rgb(255 255 255 / 0.85);
+  font-size: var(--mantine-font-size-xs);
+}
+
+@media (min-width: 36em) {
+  .lockup {
+    display: block;
+  }
+}
+
+@media (min-width: 48em) {
+  .page {
+    --banner-h: 260px;
+  }
+
+  .header,
+  .footer {
+    padding-left: var(--mantine-spacing-xl);
+    padding-right: var(--mantine-spacing-xl);
+  }
+}
+
+@media (min-width: 62em) {
+  .page {
+    --banner-h: clamp(340px, 52vh, 520px);
+    --lift: 56px; /* how far below the photo's top edge the card starts */
+  }
+
+  .content {
+    margin-top: calc(var(--lift) - var(--banner-h));
+    padding: 0 var(--mantine-spacing-xl) var(--mantine-spacing-xl);
+    grid-template-columns: minmax(0, 1fr) 420px;
+    column-gap: 64px;
+    row-gap: 0;
+    justify-items: stretch;
+    align-items: start;
+  }
+
+  .caption {
+    grid-column: 1;
+    grid-row: 1;
+    min-height: calc(var(--banner-h) - var(--lift));
+    padding-bottom: var(--mantine-spacing-xl);
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    color: var(--mantine-color-white);
+    text-shadow: 0 1px 4px rgb(0 0 0 / 0.45);
+  }
+
+  .card {
+    grid-column: 2;
+    grid-row: 1 / span 2;
+    max-width: none;
+  }
+
+  .notes {
+    grid-column: 1;
+    grid-row: 2;
+    max-width: 520px;
+    padding-top: var(--mantine-spacing-xl);
+  }
+}

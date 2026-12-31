@@ -1,0 +1,897 @@
+// Billing: what the hospital charges for, and at what price for whom. Billing
+// owns every price: clinical and front-office writes never carry one (slice 3
+// calls resolvePrices). Tariff rows are dated, never edited: a change ends the
+// current row (valid_to, set once) and inserts a new one, and only an approved
+// tariff change may do either (trigger tariff_before_write). Overlaps are
+// refused by the exclusion constraint tariff_no_overlap (hand-written SQL:
+// Prisma ignores exclusion constraints, so a database test checks it exists).
+// Services and price lists are created and changed only by an approved
+// catalogue change (triggers billable_service_before_write and
+// price_list_before_write); the CASH list comes from the migration.
+// Money: integer paise in BIGINT.
+
+enum BillingPayerType {
+  CASH // exactly one list (price_list_one_cash), created by the migration
+  CORPORATE
+  INSURER
+  TPA
+  GOVT_SCHEME
+
+  @@map("billing_payer_type")
+}
+
+enum BillingServiceCategory {
+  CONSULTATION
+  INVESTIGATION
+  PROCEDURE
+  ACCOMMODATION
+  OTHER
+
+  @@map("billing_service_category")
+}
+
+enum BillingTariffAction {
+  SET // a price from the change's effective date
+  END // no price from the effective date
+
+  @@map("billing_tariff_action")
+}
+
+enum BillingTariffChangeReason {
+  NEW_SERVICE
+  REVISION
+  PANEL_AGREEMENT
+  CORRECTION
+  DISCONTINUE
+  OTHER // note required
+
+  @@map("billing_tariff_change_reason")
+}
+
+// Tariff and catalogue changes.
+enum BillingChangeSource {
+  FORM
+  CSV
+
+  @@map("billing_change_source")
+}
+
+enum BillingCatalogueOp {
+  SERVICE_CREATE
+  SERVICE_UPDATE // the full new name, category, department and doctor_pricing
+  SERVICE_DEACTIVATE
+  PRICE_LIST_CREATE // a panel only; CASH comes from the migration
+  PRICE_LIST_DEACTIVATE // a panel only
+
+  @@map("billing_catalogue_op")
+}
+
+model BillableService {
+  id            String                 @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code          String                 @unique @db.VarChar(24) // ^[A-Z0-9][A-Z0-9-]{1,23}$
+  name          String                 @db.VarChar(120)
+  category      BillingServiceCategory
+  departmentId  String?                @map("department_id") @db.Uuid
+  department    Department?            @relation(fields: [departmentId], references: [id])
+  doctorPricing Boolean                @default(false) @map("doctor_pricing") // may carry doctor-specific tariffs
+  active        Boolean                @default(true) // false once deactivated; never back
+  version       Int                    @default(0) // +1 per approved SERVICE_UPDATE or SERVICE_DEACTIVATE
+  createdAt     DateTime               @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String                 @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime               @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?                @map("updated_by_id") @db.Uuid
+
+  tariffs        Tariff[]
+  changeLines    TariffChangeLine[]
+  catalogueLines CatalogueChangeLine[]
+
+  // OPD: visits for this consultation, and what was charged for it.
+  encounters        Encounter[]
+  charges           Charge[]
+  chargeExceptions  ChargeException[]
+  orderItems        ClinicalOrderItem[]
+  bedClasses        BedClass[]
+  censusLines       CensusLine[]
+  serviceEventsFrom BedClassServiceEvent[]    @relation("BedClassServiceEventFrom")
+  serviceEventsTo   BedClassServiceEvent[]    @relation("BedClassServiceEventTo")
+  estimateLines     AdmissionEstimateLine[]
+  labDefinition     LabTestDefinition?
+  radDefinition     RadStudyDefinition?
+  otBookings        OtBooking[]
+  otOperationNotes  OtOperationNote[]
+  packageInclusions BillingPackageInclusion[] // slice 27
+
+  @@index([departmentId])
+  @@index([name(ops: raw("gin_trgm_ops"))], type: Gin, map: "billable_service_name_trgm_idx")
+  @@map("billable_service")
+}
+
+model PriceList {
+  id             String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code           String           @unique @db.VarChar(16) // ^[A-Z][A-Z0-9_-]{1,15}$; "CASH" for the cash list
+  name           String           @db.VarChar(100)
+  payerType      BillingPayerType @map("payer_type")
+  fallbackToCash Boolean          @default(false) @map("fallback_to_cash") // no panel price: use cash? Fixed at creation
+  active         Boolean          @default(true) // false once deactivated; CASH never
+  version        Int              @default(0) // +1 per approved PRICE_LIST_DEACTIVATE
+  createdAt      DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById    String           @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt      DateTime         @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById    String?          @map("updated_by_id") @db.Uuid
+
+  tariffs        Tariff[]
+  changeLines    TariffChangeLine[]
+  catalogueLines CatalogueChangeLine[]
+
+  // OPD: visits paid by this list (CASH or a panel), and their charges.
+  encounters        Encounter[]
+  charges           Charge[]
+  chargeExceptions  ChargeException[]
+  admissions        Admission[]
+  estimates         AdmissionEstimate[]
+  censusLines       CensusLine[]
+  ipBills           IpBill[]
+  packagePrices     BillingPackagePrice[] // slice 27
+  admissionPackages IpAdmissionPackage[]
+  insCases          InsCase[]
+  insEligibilities  InsCaseEligibility[]
+  insPayerRules     InsPayerRule[]
+  payerChangesFrom  IpPayerChange[]       @relation("PayerChangeFrom")
+  payerChangesTo    IpPayerChange[]       @relation("PayerChangeTo")
+
+  @@unique([payerType], map: "price_list_one_cash", where: raw("payer_type = 'CASH'"))
+  @@map("price_list")
+}
+
+// A price for (list, service, optional doctor) over [valid_from, valid_to).
+// valid_to NULL = open-ended. valid_to = valid_from = a future price cancelled
+// before it started (an empty range, which overlaps nothing).
+model Tariff {
+  id           String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  priceListId  String           @map("price_list_id") @db.Uuid
+  priceList    PriceList        @relation(fields: [priceListId], references: [id])
+  serviceId    String           @map("service_id") @db.Uuid
+  service      BillableService  @relation(fields: [serviceId], references: [id])
+  doctorId     String?          @map("doctor_id") @db.Uuid // a Staff id; NULL = any doctor
+  doctor       Staff?           @relation(fields: [doctorId], references: [id])
+  amountPaise  BigInt           @map("amount_paise")
+  validFrom    DateTime         @map("valid_from") @db.Date
+  validTo      DateTime?        @map("valid_to") @db.Date // the only column the app may UPDATE, once
+  changeLineId String           @unique @map("change_line_id") @db.Uuid
+  changeLine   TariffChangeLine @relation("TariffFromLine", fields: [changeLineId], references: [id])
+  createdAt    DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById  String           @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt    DateTime         @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById  String?          @map("updated_by_id") @db.Uuid
+
+  basisOf TariffChangeLine[] @relation("TariffChangeBasis")
+  charges Charge[]
+
+  @@index([priceListId, serviceId, validFrom])
+  @@index([serviceId, validFrom])
+  @@index([doctorId])
+  @@map("tariff")
+}
+
+// One proposed change: an effective date, a reason and its lines. Insert-only.
+// Its approval_request has kind 'billing.tariff_change' and subject_id = id.
+model TariffChange {
+  id            String                    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  effectiveFrom DateTime                  @map("effective_from") @db.Date
+  reason        BillingTariffChangeReason
+  note          String?                   @db.VarChar(500)
+  source        BillingChangeSource
+  fileName      String?                   @map("file_name") @db.VarChar(120) // CSV only, as the browser gave it
+  fileSha256    String?                   @map("file_sha256") @db.Char(64) // CSV only: SHA-256 of the UTF-8 text parsed
+  lineCount     Int                       @map("line_count")
+  createdAt     DateTime                  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String                    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime                  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?                   @map("updated_by_id") @db.Uuid
+
+  lines TariffChangeLine[]
+
+  @@map("tariff_change")
+}
+
+// One key's change inside a TariffChange. Insert-only, and frozen once the
+// change is submitted (trigger tariff_change_line_frozen). basis_* records the
+// timeline the maker saw, so approval refuses a change whose basis moved.
+model TariffChangeLine {
+  id               String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tariffChangeId   String              @map("tariff_change_id") @db.Uuid
+  tariffChange     TariffChange        @relation(fields: [tariffChangeId], references: [id])
+  lineNo           Int                 @map("line_no")
+  sourceRow        Int?                @map("source_row") // CSV row number (header = 1)
+  priceListId      String              @map("price_list_id") @db.Uuid
+  priceList        PriceList           @relation(fields: [priceListId], references: [id])
+  serviceId        String              @map("service_id") @db.Uuid
+  service          BillableService     @relation(fields: [serviceId], references: [id])
+  doctorId         String?             @map("doctor_id") @db.Uuid
+  doctor           Staff?              @relation(fields: [doctorId], references: [id])
+  action           BillingTariffAction
+  amountPaise      BigInt?             @map("amount_paise") // SET only
+  basisTariffId    String?             @map("basis_tariff_id") @db.Uuid // the key's latest row at proposal
+  basisTariff      Tariff?             @relation("TariffChangeBasis", fields: [basisTariffId], references: [id])
+  basisAmountPaise BigInt?             @map("basis_amount_paise") // the price in force on the effective date without this change
+  createdAt        DateTime            @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById      String              @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt        DateTime            @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById      String?             @map("updated_by_id") @db.Uuid
+
+  tariff Tariff? @relation("TariffFromLine")
+
+  @@unique([tariffChangeId, lineNo])
+  @@index([priceListId, serviceId])
+  @@index([basisTariffId])
+  @@map("tariff_change_line")
+}
+
+// One proposed catalogue change. Insert-only. Its approval_request has kind
+// 'billing.catalogue_change' and subject_id = id. No effective date: a
+// catalogue change moves no price (a deactivation needs every price ended first).
+model CatalogueChange {
+  id          String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  note        String?             @db.VarChar(500)
+  source      BillingChangeSource
+  fileName    String?             @map("file_name") @db.VarChar(120)
+  fileSha256  String?             @map("file_sha256") @db.Char(64)
+  lineCount   Int                 @map("line_count")
+  createdAt   DateTime            @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String              @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime            @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?             @map("updated_by_id") @db.Uuid
+
+  lines CatalogueChangeLine[]
+
+  @@map("catalogue_change")
+}
+
+// One service or price list's change. Insert-only, frozen once submitted
+// (trigger catalogue_change_line_frozen). Which columns are set depends on op
+// (CHECK catalogue_change_line_shape). basis_version is the row's version the
+// maker saw, so approval refuses a change whose target moved.
+model CatalogueChangeLine {
+  id                String                  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  catalogueChangeId String                  @map("catalogue_change_id") @db.Uuid
+  catalogueChange   CatalogueChange         @relation(fields: [catalogueChangeId], references: [id])
+  lineNo            Int                     @map("line_no")
+  sourceRow         Int?                    @map("source_row")
+  op                BillingCatalogueOp
+  code              String                  @db.VarChar(24) // the service or list code; for CREATE, the new code
+  serviceId         String?                 @map("service_id") @db.Uuid // SERVICE_UPDATE, SERVICE_DEACTIVATE
+  service           BillableService?        @relation(fields: [serviceId], references: [id])
+  priceListId       String?                 @map("price_list_id") @db.Uuid // PRICE_LIST_DEACTIVATE
+  priceList         PriceList?              @relation(fields: [priceListId], references: [id])
+  basisVersion      Int?                    @map("basis_version") // UPDATE and DEACTIVATE
+  name              String?                 @db.VarChar(120) // CREATE and SERVICE_UPDATE: the new name
+  category          BillingServiceCategory?
+  departmentId      String?                 @map("department_id") @db.Uuid
+  department        Department?             @relation(fields: [departmentId], references: [id])
+  doctorPricing     Boolean?                @map("doctor_pricing")
+  payerType         BillingPayerType?       @map("payer_type") // PRICE_LIST_CREATE
+  fallbackToCash    Boolean?                @map("fallback_to_cash") // PRICE_LIST_CREATE
+  createdAt         DateTime                @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById       String                  @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt         DateTime                @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById       String?                 @map("updated_by_id") @db.Uuid
+
+  @@unique([catalogueChangeId, lineNo])
+  @@index([code])
+  @@index([serviceId])
+  @@index([priceListId])
+  @@map("catalogue_change_line")
+}
+
+// ---- Charges, cashier sessions and receipts (slice 3). Every charge comes
+// from something that happened (source_type, source_id) and is priced from a
+// tariff row (tariff_id); a charge, an exception, a receipt and an allocation
+// are never changed or deleted (no UPDATE grant, and triggers that refuse
+// UPDATE). Cancelling or refunding after payment is slice 6.
+
+enum BillingChargeSource {
+  OPD_CONSULTATION // source_id = the encounter
+  OPD_ORDER_ITEM // source_id = the clinical_order_item (slice 5)
+  PHARMACY_DISPENSE_LINE // source_id = the dispense_line (slice 8); priced from the batches' MRP, no service or tariff
+  IPD_BED_DAY // source_id = the census_line (slice 17): one bed-day of an admission, priced from the bed class's room service
+  PHARMACY_IP_DISPENSE_LINE // source_id = the ip_dispense_line (slice 20): a medicine dispensed to the ward, priced from its one batch's MRP
+  OT_PROCEDURE // source_id = the ot_case (slice 22): the booking's procedure service, posted when the case closes
+  OT_ANAESTHESIA // source_id = the ot_case: the service of the recorded anaesthesia type
+  OT_TIME // source_id = the ot_case: OT-TIME-30 per started 30 minutes, the charge carries the quantity
+  OT_ITEM_USE // source_id = the ot_item_use (slice 22): a consumable, implant or OT drug used, priced from its one batch's MRP
+
+  @@map("billing_charge_source")
+}
+
+enum BillingChargeEntry {
+  CHARGE
+  REVERSAL // an unpaid order item cancelled (slice 5); refunds of paid charges come in slice 6
+
+  @@map("billing_charge_entry")
+}
+
+// resolvePrices' NO_TARIFF reasons.
+enum BillingNoTariffReason {
+  NOT_IN_LIST
+  NOT_IN_LIST_OR_CASH
+
+  @@map("billing_no_tariff_reason")
+}
+
+enum BillingCashierSessionStatus {
+  OPEN
+  CLOSED // frozen
+
+  @@map("billing_cashier_session_status")
+}
+
+enum BillingPaymentMode {
+  CASH
+  CARD // reference required
+  UPI // reference required
+
+  @@map("billing_payment_mode")
+}
+
+// A priced charge. Trigger charge_guard: it says what its tariff row says
+// (service, doctor, amount, in force on the service date, on the visit's list
+// or, for a panel that falls back, on CASH), for the visit's patient, list
+// and consultation; a cash charge above zero only on a visit still waiting
+// for its fee.
+model Charge {
+  id            String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  patientId     String              @map("patient_id") @db.Uuid
+  patient       Patient             @relation(fields: [patientId], references: [id])
+  encounterId   String              @map("encounter_id") @db.Uuid
+  encounter     Encounter           @relation(fields: [encounterId], references: [id])
+  sourceType    BillingChargeSource @map("source_type")
+  sourceId      String              @map("source_id") @db.Uuid
+  entryType     BillingChargeEntry  @default(CHARGE) @map("entry_type")
+  serviceId     String?             @map("service_id") @db.Uuid // null for a medicine (PHARMACY_DISPENSE_LINE)
+  service       BillableService?    @relation(fields: [serviceId], references: [id], onDelete: Restrict)
+  doctorStaffId String?             @map("doctor_staff_id") @db.Uuid // the visit's doctor when the service takes doctor prices
+  doctor        Staff?              @relation(fields: [doctorStaffId], references: [id])
+  priceListId   String              @map("price_list_id") @db.Uuid // the visit's list (who pays)
+  priceList     PriceList           @relation(fields: [priceListId], references: [id])
+  tariffId      String?             @map("tariff_id") @db.Uuid // the row that priced it (may be CASH for a panel that falls back)
+  tariff        Tariff?             @relation(fields: [tariffId], references: [id], onDelete: Restrict)
+  amountPaise   BigInt              @map("amount_paise")
+  description   String?             @db.VarChar(200) // a medicine charge only: what was dispensed
+  quantity      Int? // a medicine charge only: units
+  serviceDate   DateTime            @map("service_date") @db.Date
+  createdAt     DateTime            @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String              @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime            @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?             @map("updated_by_id") @db.Uuid
+
+  allocation  ReceiptAllocation?
+  discounts   BillingDiscount[]
+  refunds     BillingRefund[]
+  exception   ChargeException? // the exception this charge priced (slice 10b)
+  credits     ChargeCredit[] // slice 20: units of a ward medicine returned unused, credited at the line's batch price
+  ipBillLines IpBillLine[]
+
+  @@unique([sourceType, sourceId, entryType], map: "charge_source_unique")
+  @@index([encounterId])
+  @@index([patientId])
+  @@index([tariffId])
+  @@map("charge")
+}
+
+// A charge that could not be priced (NO_TARIFF): care went ahead, billing
+// sees it. Pricing it (slice 10b) posts the charge from the tariff in force on
+// the service date, or else today, and records resolved_at, resolved_by_id and
+// charge_id once (trigger charge_exception_guard); nothing else about it changes.
+model ChargeException {
+  id            String                @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  patientId     String                @map("patient_id") @db.Uuid
+  patient       Patient               @relation(fields: [patientId], references: [id])
+  encounterId   String                @map("encounter_id") @db.Uuid
+  encounter     Encounter             @relation(fields: [encounterId], references: [id])
+  sourceType    BillingChargeSource   @map("source_type")
+  sourceId      String                @map("source_id") @db.Uuid
+  serviceId     String                @map("service_id") @db.Uuid
+  service       BillableService       @relation(fields: [serviceId], references: [id])
+  doctorStaffId String?               @map("doctor_staff_id") @db.Uuid
+  doctor        Staff?                @relation(fields: [doctorStaffId], references: [id])
+  priceListId   String                @map("price_list_id") @db.Uuid
+  priceList     PriceList             @relation(fields: [priceListId], references: [id])
+  serviceDate   DateTime              @map("service_date") @db.Date
+  reason        BillingNoTariffReason
+  quantity      Int?
+  resolvedAt    DateTime?             @map("resolved_at") @db.Timestamptz(6)
+  resolvedById  String?               @map("resolved_by_id") @db.Uuid
+  resolvedBy    User?                 @relation("ChargeExceptionResolvedBy", fields: [resolvedById], references: [id])
+  chargeId      String?               @unique @map("charge_id") @db.Uuid
+  charge        Charge?               @relation(fields: [chargeId], references: [id])
+  createdAt     DateTime              @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String                @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime              @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?               @map("updated_by_id") @db.Uuid
+
+  @@unique([sourceType, sourceId], map: "charge_exception_source_unique")
+  @@index([encounterId])
+  @@index([createdAt])
+  @@index([createdAt, id], map: "charge_exception_unresolved", where: raw("resolved_at IS NULL"))
+  @@map("charge_exception")
+}
+
+// A cashier's session at a counter. One OPEN session per cashier; its
+// business date is the hospital date it opened. Closing records the counted
+// cash and the expected cash (the opening float plus the session's cash
+// receipts, computed by the database); a difference needs a reason. A
+// CLOSED session never changes (trigger cashier_session_guard).
+model CashierSession {
+  id                String                      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  cashierUserId     String                      @map("cashier_user_id") @db.Uuid
+  cashier           User                        @relation(fields: [cashierUserId], references: [id])
+  counterName       String                      @map("counter_name") @db.VarChar(40)
+  businessDate      DateTime                    @map("business_date") @db.Date
+  openingFloatPaise BigInt                      @map("opening_float_paise")
+  openedAt          DateTime                    @default(now()) @map("opened_at") @db.Timestamptz(6)
+  status            BillingCashierSessionStatus @default(OPEN)
+  closedAt          DateTime?                   @map("closed_at") @db.Timestamptz(6)
+  countedCashPaise  BigInt?                     @map("counted_cash_paise")
+  expectedCashPaise BigInt?                     @map("expected_cash_paise")
+  differenceReason  String?                     @map("difference_reason") @db.VarChar(200)
+  version           Int                         @default(0)
+  createdAt         DateTime                    @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById       String                      @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt         DateTime                    @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById       String?                     @map("updated_by_id") @db.Uuid
+
+  receipts Receipt[]
+  refunds  BillingRefund[]
+
+  @@unique([cashierUserId], map: "cashier_session_one_open", where: raw("status = 'OPEN'"))
+  @@index([cashierUserId, openedAt])
+  @@map("cashier_session")
+}
+
+// A payment taken at the counter. Trigger receipt_guard: only in an OPEN
+// session of the user writing it, for the visit's patient. Gap-free numbers
+// per financial year (RC-2627-000001). Never changed.
+model Receipt {
+  id               String             @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  receiptNo        String             @unique @map("receipt_no") @db.VarChar(20)
+  cashierSessionId String             @map("cashier_session_id") @db.Uuid
+  cashierSession   CashierSession     @relation(fields: [cashierSessionId], references: [id])
+  patientId        String             @map("patient_id") @db.Uuid
+  patient          Patient            @relation(fields: [patientId], references: [id])
+  encounterId      String             @map("encounter_id") @db.Uuid
+  encounter        Encounter          @relation(fields: [encounterId], references: [id])
+  kind             BillingReceiptKind @default(CHARGES) // slice 16: a DEPOSIT receipt has no allocations and is for an IPD admission
+  amountPaise      BigInt             @map("amount_paise")
+  mode             BillingPaymentMode
+  reference        String?            @db.VarChar(40) // CARD and UPI only
+  createdAt        DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById      String             @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt        DateTime           @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById      String?            @map("updated_by_id") @db.Uuid
+
+  allocations ReceiptAllocation[]
+  refunds     BillingRefund[]
+
+  @@index([cashierSessionId])
+  @@index([encounterId])
+  @@index([patientId])
+  @@map("receipt")
+}
+
+// Which charge a receipt paid: one allocation per charge, ever (charge_id
+// UNIQUE), of exactly the charge's amount, a cash charge of the receipt's
+// visit. The allocations of a receipt add up to its amount (checked at
+// commit: receipt_balanced, receipt_allocation_balanced).
+model ReceiptAllocation {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  receiptId   String   @map("receipt_id") @db.Uuid
+  receipt     Receipt  @relation(fields: [receiptId], references: [id])
+  chargeId    String   @unique @map("charge_id") @db.Uuid
+  charge      Charge   @relation(fields: [chargeId], references: [id])
+  amountPaise BigInt   @map("amount_paise")
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?  @map("updated_by_id") @db.Uuid
+
+  @@index([receiptId])
+  @@map("receipt_allocation")
+}
+
+// ---- Discounts and refunds (slice 10a). Both are decided through the approvals
+// engine (kinds billing.discount and billing.refund, subject_id = the row's id);
+// the row's status follows the request (the engine's apply, and the kind's
+// onDecided for a rejection or withdrawal), and a guard trigger refuses a status
+// the request does not say. Payable of a charge = its amount - its approved
+// discount (function charge_payable_paise).
+
+enum BillingDiscountStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  WITHDRAWN
+
+  @@map("billing_discount_status")
+}
+
+enum BillingRefundStatus {
+  PENDING
+  APPROVED
+  PAID
+  REJECTED
+  WITHDRAWN
+
+  @@map("billing_refund_status")
+}
+
+// Lookups the hospital edits later (code is stable; OTHER needs a note).
+model BillingDiscountReason {
+  code         String  @id @db.VarChar(24)
+  name         String  @db.VarChar(60)
+  noteRequired Boolean @default(false) @map("note_required")
+  active       Boolean @default(true)
+  sortOrder    Int     @map("sort_order")
+
+  discounts   BillingDiscount[]
+  concessions IpConcession[]
+
+  @@map("billing_discount_reason")
+}
+
+model BillingRefundReason {
+  code         String  @id @db.VarChar(24)
+  name         String  @db.VarChar(60)
+  noteRequired Boolean @default(false) @map("note_required")
+  active       Boolean @default(true)
+  sortOrder    Int     @map("sort_order")
+
+  refunds BillingRefund[]
+
+  @@map("billing_refund_reason")
+}
+
+// A concession on one unpaid, unreversed cash charge (not a medicine). At most
+// one PENDING or APPROVED discount per charge. Never deleted.
+model BillingDiscount {
+  id          String                @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  chargeId    String                @map("charge_id") @db.Uuid
+  charge      Charge                @relation(fields: [chargeId], references: [id])
+  amountPaise BigInt                @map("amount_paise")
+  reasonCode  String                @map("reason_code") @db.VarChar(24)
+  reason      BillingDiscountReason @relation(fields: [reasonCode], references: [code])
+  note        String?               @db.VarChar(300)
+  status      BillingDiscountStatus @default(PENDING)
+  version     Int                   @default(0)
+  createdAt   DateTime              @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String                @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime              @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?               @map("updated_by_id") @db.Uuid
+
+  @@unique([chargeId], map: "billing_discount_one_live", where: raw("status <> 'REJECTED' AND status <> 'WITHDRAWN'"))
+  @@index([createdAt])
+  @@map("billing_discount")
+}
+
+// A refund of one paid charge: PENDING -> APPROVED (the charge is reversed and
+// an order item cancelled) -> PAID by a cashier in their own open session of
+// today, with a gap-free number RF-<financial year>-<n>. The amount is the
+// charge's receipt allocation, never typed. At most one live refund per charge.
+model BillingRefund {
+  id               String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  chargeId         String?             @map("charge_id") @db.Uuid // null: the refund of a whole deposit receipt (slice 16)
+  charge           Charge?             @relation(fields: [chargeId], references: [id], onDelete: Restrict)
+  receiptId        String              @map("receipt_id") @db.Uuid
+  receipt          Receipt             @relation(fields: [receiptId], references: [id])
+  amountPaise      BigInt              @map("amount_paise")
+  reasonCode       String              @map("reason_code") @db.VarChar(24)
+  reason           BillingRefundReason @relation(fields: [reasonCode], references: [code])
+  note             String?             @db.VarChar(300)
+  status           BillingRefundStatus @default(PENDING)
+  version          Int                 @default(0)
+  refundNo         String?             @unique @map("refund_no") @db.VarChar(20)
+  cashierSessionId String?             @map("cashier_session_id") @db.Uuid
+  cashierSession   CashierSession?     @relation(fields: [cashierSessionId], references: [id])
+  finalBillId      String?             @map("final_bill_id") @db.Uuid // slice 24: the refund of the deposit left over at discharge is bound to the final bill
+  finalBill        IpBill?             @relation(fields: [finalBillId], references: [id])
+  payeeName        String?             @map("payee_name") @db.VarChar(100) // slice 25: who the refund is paid to (after a death, a named relative)
+  payeeRelation    String?             @map("payee_relation") @db.VarChar(40)
+  mode             BillingPaymentMode?
+  reference        String?             @db.VarChar(40)
+  paidAt           DateTime?           @map("paid_at") @db.Timestamptz(6)
+  createdAt        DateTime            @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById      String              @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt        DateTime            @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById      String?             @map("updated_by_id") @db.Uuid
+
+  @@unique([chargeId], map: "billing_refund_one_live", where: raw("status <> 'REJECTED' AND status <> 'WITHDRAWN'"))
+  @@unique([receiptId], map: "billing_refund_one_live_deposit", where: raw("charge_id IS NULL AND final_bill_id IS NULL AND status <> 'REJECTED' AND status <> 'WITHDRAWN'"))
+  @@index([cashierSessionId])
+  @@index([createdAt])
+  @@index([finalBillId])
+  @@map("billing_refund")
+}
+
+// The close of one earlier business date (slice 10b, M10): one row per date, written once and never changed. It
+// stores the totals the screen showed (receipts and refunds paid by mode, the sessions' expected and counted cash), the
+// card and UPI settlement totals typed in from the terminals, the differences, and a reason for any difference.
+// Trigger billing_day_close_guard recomputes every total from the receipts, refunds and sessions of that date and
+// refuses a date that is not before today or that still has an OPEN session; once a date is closed the database
+// refuses a session, receipt or refund payment dated that day. Cash differences are counted less expected; card and
+// UPI differences are settled less (receipts - refunds) of that mode.
+model BillingDayClose {
+  id                String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  businessDate      DateTime @unique @map("business_date") @db.Date
+  sessionCount      Int      @map("session_count")
+  receiptCount      Int      @map("receipt_count")
+  refundCount       Int      @map("refund_count")
+  receiptCashPaise  BigInt   @map("receipt_cash_paise")
+  receiptCardPaise  BigInt   @map("receipt_card_paise")
+  receiptUpiPaise   BigInt   @map("receipt_upi_paise")
+  refundCashPaise   BigInt   @map("refund_cash_paise")
+  refundCardPaise   BigInt   @map("refund_card_paise")
+  refundUpiPaise    BigInt   @map("refund_upi_paise")
+  expectedCashPaise BigInt   @map("expected_cash_paise")
+  countedCashPaise  BigInt   @map("counted_cash_paise")
+  cardSettledPaise  BigInt   @map("card_settled_paise")
+  upiSettledPaise   BigInt   @map("upi_settled_paise")
+  cashDiffPaise     BigInt   @map("cash_diff_paise")
+  cardDiffPaise     BigInt   @map("card_diff_paise")
+  upiDiffPaise      BigInt   @map("upi_diff_paise")
+  reason            String?  @db.VarChar(500)
+  closedAt          DateTime @default(now()) @map("closed_at") @db.Timestamptz(6)
+  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById       String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt         DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById       String?  @map("updated_by_id") @db.Uuid
+
+  @@map("billing_day_close")
+}
+
+enum BillingReceiptKind {
+  CHARGES
+  DEPOSIT
+  SETTLEMENT // slice 24: the amount due on a current final bill, collected before the gate pass
+
+  @@map("billing_receipt_kind")
+}
+
+// A credit against a CHARGE (slice 20, M9): the returned units of a ward medicine line, credited at the line's batch price
+// (floor(units x MRP per pack / pack size)). One credit per checked return (return_id unique); the credits of a charge never
+// add up to more than the charge (charge_credit_guard, HIS28). The admission's net charges (admission_net_charges_paise) and so
+// its deposit balance subtract the credits. Insert-only. Never discounted, never paid or refunded: an inpatient charge is not
+// collected at a counter, it nets against the deposit.
+model ChargeCredit {
+  id          String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  chargeId    String       @map("charge_id") @db.Uuid
+  charge      Charge       @relation(fields: [chargeId], references: [id])
+  patientId   String       @map("patient_id") @db.Uuid
+  patient     Patient      @relation(fields: [patientId], references: [id])
+  encounterId String       @map("encounter_id") @db.Uuid
+  encounter   Encounter    @relation(fields: [encounterId], references: [id])
+  returnId    String       @unique @map("return_id") @db.Uuid
+  return      IpMedReturn  @relation(fields: [returnId], references: [id])
+  units       Int
+  amountPaise BigInt       @map("amount_paise")
+  createdAt   DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String       @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime     @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?      @map("updated_by_id") @db.Uuid
+  ipBillLines IpBillLine[]
+
+  @@index([chargeId])
+  @@index([encounterId])
+  @@index([patientId])
+  @@map("charge_credit")
+}
+
+// ---- The inpatient bill (slice 24, D5 and D6). An interim or final bill is a numbered, frozen snapshot of the admission's ledger at the
+// instant it was made (the lines are stored with it, never recomputed). A final bill records the hospital date it is billed through
+// (the census posts no bed-day on or before it) and is current while nothing was posted on the admission after it (function
+// ip_bill_is_current, read from the ledger). One live final bill per admission; making it again supersedes the old one (the new bill's
+// supersedes_id; the old one's status SUPERSEDED). Guard SQLSTATE HIS32 checks the snapshot against the ledger to the paisa.
+model IpBill {
+  id                      String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  number                  String              @unique @db.VarChar(20) // IB-2627-000123 or FB-2627-000123
+  kind                    String              @db.VarChar(7) // INTERIM, FINAL
+  status                  String              @default("LIVE") @db.VarChar(10) // LIVE, SUPERSEDED (a final bill only)
+  admissionId             String              @map("admission_id") @db.Uuid
+  admission               Admission           @relation(fields: [admissionId], references: [id])
+  patientId               String              @map("patient_id") @db.Uuid
+  patient                 Patient             @relation(fields: [patientId], references: [id])
+  encounterId             String              @map("encounter_id") @db.Uuid
+  encounter               Encounter           @relation(fields: [encounterId], references: [id])
+  priceListId             String              @map("price_list_id") @db.Uuid
+  priceList               PriceList           @relation(fields: [priceListId], references: [id])
+  madeAt                  DateTime            @default(now()) @map("made_at") @db.Timestamptz(6)
+  billedThrough           DateTime?           @map("billed_through") @db.Date // a final bill: the hospital date it was made
+  chargesPaise            BigInt              @map("charges_paise")
+  reversalsPaise          BigInt              @map("reversals_paise")
+  creditsPaise            BigInt              @map("credits_paise")
+  discountsPaise          BigInt              @map("discounts_paise")
+  netChargesPaise         BigInt              @map("net_charges_paise")
+  depositsPaise           BigInt              @map("deposits_paise") // deposit receipts, gross
+  settlementsPaise        BigInt              @map("settlements_paise")
+  depositRefundsPaidPaise BigInt              @map("deposit_refunds_paid_paise")
+  balancePaise            BigInt              @map("balance_paise") // signed: deposits + settlements - refunds paid - net charges
+  packagePricePaise       BigInt              @default(0) @map("package_price_paise") // slice 27: the package price billed once (a PACKAGE line)
+  coveredPaise            BigInt              @default(0) @map("covered_paise") // slice 27: what the package covers of the charges
+  concessionsPaise        BigInt              @default(0) @map("concessions_paise") // slice 28: the approved concessions applied (ip_concession_applied_paise); not part of discounts_paise
+  admissionPackageId      String?             @map("admission_package_id") @db.Uuid
+  admissionPackage        IpAdmissionPackage? @relation(fields: [admissionPackageId], references: [id])
+  packageSnapshot         Json?               @map("package_snapshot") @db.JsonB // slice 27: the package, its version and the limits used when the bill was made
+  supersedesId            String?             @unique @map("supersedes_id") @db.Uuid
+  supersedes              IpBill?             @relation("IpBillSupersedes", fields: [supersedesId], references: [id])
+  supersededBy            IpBill?             @relation("IpBillSupersedes")
+  reason                  String?             @db.VarChar(300) // making a final bill again
+  version                 Int                 @default(0)
+  createdAt               DateTime            @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById             String              @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt               DateTime            @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById             String?             @map("updated_by_id") @db.Uuid
+
+  lines            IpBillLine[]
+  dischargeCredits IpDischargeCredit[]
+  refunds          BillingRefund[]
+  gatePasses       IpGatePass[]
+
+  @@unique([admissionId], map: "ip_bill_one_live_final", where: raw("(((kind)::text = 'FINAL'::text) AND ((status)::text = 'LIVE'::text))"))
+  @@index([admissionId, madeAt])
+  @@index([patientId])
+  @@index([encounterId])
+  @@index([priceListId])
+  @@index([admissionPackageId])
+  @@map("ip_bill")
+}
+
+// One line of a bill snapshot: a charge, its reversal (negative) or a medicine return credit (negative), as the ledger had it.
+model IpBillLine {
+  id             String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  billId         String        @map("bill_id") @db.Uuid
+  bill           IpBill        @relation(fields: [billId], references: [id])
+  lineNo         Int           @map("line_no")
+  chargeId       String?       @map("charge_id") @db.Uuid // the charge or reversal row (null for a credit)
+  charge         Charge?       @relation(fields: [chargeId], references: [id])
+  creditId       String?       @map("credit_id") @db.Uuid // the charge_credit row (credit lines only)
+  concessionId   String?       @map("concession_id") @db.Uuid // slice 28: the ip_concession row (concession lines only)
+  concession     IpConcession? @relation(fields: [concessionId], references: [id])
+  credit         ChargeCredit? @relation(fields: [creditId], references: [id])
+  serviceDate    DateTime      @map("service_date") @db.Date
+  category       String        @db.VarChar(12)
+  kind           String        @db.VarChar(10) // CHARGE, REVERSAL, CREDIT, PACKAGE, CONCESSION
+  description    String        @db.VarChar(200)
+  quantity       Int
+  unitPricePaise BigInt?       @map("unit_price_paise")
+  amountPaise    BigInt        @map("amount_paise") // negative for a reversal and a credit
+  coveredPaise   BigInt        @default(0) @map("covered_paise") // slice 27: what the package covers of a CHARGE line (positive)
+  createdAt      DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById    String        @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt      DateTime      @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById    String?       @map("updated_by_id") @db.Uuid
+
+  @@unique([billId, lineNo])
+  @@index([chargeId])
+  @@index([creditId])
+  @@index([concessionId])
+  @@map("ip_bill_line")
+}
+
+// A discharge credit (D7): the amount due on a final bill, accepted instead of collected, decided by a second person through the approvals
+// engine (kind billing.discharge_credit, subject_id = this row's id). Bound to the final bill: it stops counting when the bill is superseded.
+model IpDischargeCredit {
+  id                     String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  admissionId            String    @map("admission_id") @db.Uuid
+  admission              Admission @relation(fields: [admissionId], references: [id])
+  patientId              String    @map("patient_id") @db.Uuid
+  patient                Patient   @relation(fields: [patientId], references: [id])
+  finalBillId            String    @map("final_bill_id") @db.Uuid
+  finalBill              IpBill    @relation(fields: [finalBillId], references: [id])
+  caseId                 String?   @map("case_id") @db.Uuid
+  case                   InsCase?  @relation(fields: [caseId], references: [id])
+  finalApprovalReference String?   @map("final_approval_reference") @db.VarChar(40)
+  amountPaise            BigInt    @map("amount_paise")
+  reason                 String    @db.VarChar(16) // PAYER_WILL_PAY, DUES_ACCEPTED
+  payerReference         String?   @map("payer_reference") @db.VarChar(40)
+  note                   String?   @db.VarChar(500)
+  status                 String    @default("PENDING") @db.VarChar(10) // PENDING, APPROVED, REJECTED, WITHDRAWN
+  version                Int       @default(0)
+  createdAt              DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById            String    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt              DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById            String?   @map("updated_by_id") @db.Uuid
+
+  @@unique([finalBillId], map: "ip_discharge_credit_one_live", where: raw("((status)::text = ANY ((ARRAY['PENDING'::character varying, 'APPROVED'::character varying])::text[]))"))
+  @@index([admissionId])
+  @@index([patientId])
+  @@index([caseId])
+  @@map("ip_discharge_credit")
+}
+
+// ---- Slice 28: approval limits and inpatient concessions
+// The most a role may approve for one scope (DISCOUNT = an OPD line discount, CONCESSION = an inpatient concession, WRITE_OFF = a claim closed with deductions or a write-off).
+// max_paise NULL = no limit; a role with no current row cannot approve the scope. One row per role and scope at a time (an exclusion constraint on the dates); a limit is never
+// edited in place: a change ends the row (valid_to) and starts another, as the approved BillingLimitChange says. role_code is no foreign key: roles are created after the migrations.
+model BillingApprovalLimit {
+  id          String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  roleCode    String              @map("role_code") @db.VarChar(40)
+  scope       String              @db.VarChar(10)
+  maxPaise    BigInt?             @map("max_paise")
+  validFrom   DateTime            @map("valid_from") @db.Date
+  validTo     DateTime?           @map("valid_to") @db.Date
+  changeId    String?             @unique @map("change_id") @db.Uuid // the approved change that started this row (null for the seeded defaults)
+  change      BillingLimitChange? @relation(fields: [changeId], references: [id])
+  createdAt   DateTime            @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String              @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime            @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?             @map("updated_by_id") @db.Uuid
+
+  @@index([roleCode, scope])
+  @@map("billing_approval_limit")
+}
+
+// A proposed change of one role's limit for one scope (kind billing.approval_limit_change, subject_id = this row's id): the billing head proposes, the medical superintendent approves.
+model BillingLimitChange {
+  id          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  roleCode    String    @map("role_code") @db.VarChar(40)
+  scope       String    @db.VarChar(10)
+  maxPaise    BigInt?   @map("max_paise") // the proposed limit, NULL = no limit
+  reason      String    @db.VarChar(300)
+  status      String    @default("PENDING") @db.VarChar(9)
+  decidedAt   DateTime? @map("decided_at") @db.Timestamptz(6)
+  version     Int       @default(0)
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?   @map("updated_by_id") @db.Uuid
+
+  limit BillingApprovalLimit?
+
+  @@unique([roleCode, scope], map: "billing_limit_change_one_pending", where: raw("((status)::text = 'PENDING'::text)"))
+  @@map("billing_limit_change")
+}
+
+// An inpatient concession (BL2: on the bill, not per line): a reduction of what the patient owes, decided by the approvals engine (kind billing.ip_concession,
+// subject_id = this row's id) within the decider's limit. Approved concessions lower the admission's net charges (ip_concession_applied_paise).
+model IpConcession {
+  id          String                @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  admissionId String                @map("admission_id") @db.Uuid
+  admission   Admission             @relation(fields: [admissionId], references: [id])
+  encounterId String                @map("encounter_id") @db.Uuid
+  encounter   Encounter             @relation(fields: [encounterId], references: [id])
+  patientId   String                @map("patient_id") @db.Uuid
+  patient     Patient               @relation(fields: [patientId], references: [id])
+  amountPaise BigInt                @map("amount_paise")
+  reasonCode  String                @map("reason_code") @db.VarChar(24)
+  reason      BillingDiscountReason @relation(fields: [reasonCode], references: [code])
+  note        String?               @db.VarChar(300)
+  status      String                @default("PENDING") @db.VarChar(9)
+  decidedAt   DateTime?             @map("decided_at") @db.Timestamptz(6)
+  version     Int                   @default(0)
+  createdAt   DateTime              @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String                @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime              @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?               @map("updated_by_id") @db.Uuid
+
+  billLines IpBillLine[]
+
+  @@unique([admissionId], map: "ip_concession_one_pending", where: raw("((status)::text = 'PENDING'::text)"))
+  @@index([admissionId, status])
+  @@index([patientId])
+  @@index([encounterId])
+  @@index([reasonCode])
+  @@map("ip_concession")
+}
+
+// The hospital's billing settings (slice 28, E6): one row. interim_every_days is N, the set day of the interim bill the worker makes for a long stay (2 to 30, default 7).
+// The billing head changes it (guard billing_setting_guard, HIS36); the version moves by one on each change.
+model BillingSetting {
+  id               String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  singleton        Boolean  @unique @default(true)
+  interimEveryDays Int      @default(7) @map("interim_every_days")
+  version          Int      @default(0)
+  createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById      String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt        DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById      String?  @map("updated_by_id") @db.Uuid
+
+  @@map("billing_setting")
+}

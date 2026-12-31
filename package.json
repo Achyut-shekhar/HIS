@@ -1,0 +1,49 @@
+{
+  "name": "his",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "shared",
+    "backend",
+    "frontend",
+    "e2e"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "db:bootstrap": "npm run bootstrap -w backend",
+    "db:migrate": "npm run migrate:deploy -w backend",
+    "db:seed": "npm run seed -w backend",
+    "db:seed:demo": "npm run seed:demo -w backend --",
+    "dev:backend": "npm run dev -w backend",
+    "dev:frontend": "npm run dev -w frontend",
+    "dev:patient-page": "npm run dev:patient -w frontend",
+    "dev:worker": "npm run dev:worker -w backend",
+    "start:worker": "npm run start:worker -w backend",
+    "dev:patient": "npm run dev:patient -w backend",
+    "start:patient": "npm run start:patient -w backend",
+    "test": "npm test --workspaces --if-present",
+    "lint": "eslint .",
+    "db:check": "npm run migrate:check -w backend",
+    "build": "npm run build -w frontend",
+    "check": "npm run lint && npm test && npm run build",
+    "e2e": "npm run e2e -w @his/e2e",
+    "e2e:p2": "npm run e2e:p2 -w @his/e2e",
+    "e2e:p2:up": "npm run e2e:p2:up -w @his/e2e",
+    "e2e:p2:down": "npm run e2e:p2:down -w @his/e2e"
+  },
+  "allowScripts": {
+    "prisma@7.10.1": true,
+    "@prisma/engines@7.10.1": true
+  },
+  "overrides": {
+    "effect": "3.22.6"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "eslint": "10.17.0",
+    "globals": "17.15.0",
+    "vitest": "5.1.2"
+  }
+}

@@ -1,0 +1,344 @@
+// The president's red flags, the frozen daily numbers and the 9:00 digest (Phase 2 slice 36, Quality and governance). Rules in SQL (migration mis_red_flags_digest): every table here is
+// append-only (his_app has INSERT and SELECT only, and a guard trigger raises HIS44 on UPDATE and DELETE as a backstop). No patient_id column anywhere (RF7), so no PATIENT_MERGE_RULES
+// entry. Staff ids (an owner, the person who set a rule) are plain UUID columns without a Prisma relation: the guards check them, and the staff model stays another module's.
+// A string column with a CHECK stands where the other slices use an enum, so a new severity or measure needs no migration.
+
+// One version of a red-flag rule: version 1 of each signal is the catalogue default (the platform seed); later versions are the medical superintendent's changes, valid from the moment made.
+model MisRedFlagRuleVersion {
+  id            String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code          String   @db.VarChar(60) // a key of RED_FLAG_SIGNALS (shared/src/red-flag-rules.js)
+  version       Int // 1, 2, 3 ...: one more than the one before, per code
+  threshold     Int // whole number in the signal's unit
+  severity      String   @db.VarChar(8) // HIGH, MEDIUM or LOW
+  ownerKind     String   @map("owner_kind") @db.VarChar(5) // ROLE or STAFF
+  ownerRoleCode String?  @map("owner_role_code") @db.VarChar(60)
+  ownerStaffId  String?  @map("owner_staff_id") @db.Uuid
+  enabled       Boolean
+  validFrom     DateTime @map("valid_from") @db.Timestamptz(6)
+  reason        String?  @db.VarChar(300) // null for version 1, 5 to 300 characters after it
+  setByStaffId  String?  @map("set_by_staff_id") @db.Uuid // null for version 1 (the platform seed)
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?  @map("updated_by_id") @db.Uuid
+
+  flags MisDigestFlag[]
+
+  @@unique([code, version])
+  @@index([code, validFrom])
+  @@map("mis_red_flag_rule_version")
+}
+
+// One measure of one hospital date, frozen: inserted once, never changed. A value is a whole number (paise for money), null when its source was not ready.
+model MisDailyValue {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  date        DateTime @db.Date
+  measureCode String   @map("measure_code") @db.VarChar(40) // a key of MEASURES (shared/src/mis-rules.js)
+  value       BigInt?
+  frozenAt    DateTime @map("frozen_at") @db.Timestamptz(6)
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?  @map("updated_by_id") @db.Uuid
+
+  @@unique([date, measureCode])
+  @@map("mis_daily_value")
+}
+
+// A recount that found a number different from the frozen one (a back-dated record). The frozen value stays; this says what it is now.
+model MisRestatement {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  date        DateTime @db.Date
+  measureCode String   @map("measure_code") @db.VarChar(40)
+  frozenValue BigInt?  @map("frozen_value")
+  newValue    BigInt?  @map("new_value")
+  foundOn     DateTime @map("found_on") @db.Date // the hospital date of the recount
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?  @map("updated_by_id") @db.Uuid
+
+  @@unique([date, measureCode, foundOn])
+  @@index([date])
+  @@map("mis_restatement")
+}
+
+// A date the president starts receiving the digest from, with the reason; the latest one made before a digest is built decides its audience.
+model MisDigestSetting {
+  id           String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  liveFrom     DateTime @map("live_from") @db.Date
+  reason       String   @db.VarChar(300)
+  setAt        DateTime @map("set_at") @db.Timestamptz(6)
+  setByStaffId String   @map("set_by_staff_id") @db.Uuid
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById  String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt    DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById  String?  @map("updated_by_id") @db.Uuid
+
+  @@index([setAt])
+  @@map("mis_digest_setting")
+}
+
+// The digest of one date, frozen once written: yesterday's numbers with the average of the 7 days before it, and the restatements found since the previous digest, as JSON (a whole
+// number each, a code, no patient). Its red flags are the rows of mis_digest_flag.
+model MisDigest {
+  id           String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  date         DateTime @unique @db.Date
+  builtAt      DateTime @map("built_at") @db.Timestamptz(6)
+  audience     String   @db.VarChar(6) // SHADOW or LIVE
+  late         Boolean // built after 09:15 on its date
+  numbers      Json     @db.JsonB // [{ code, value, averageTenths, averageWhole }] in measure order
+  restatements Json     @db.JsonB // [{ date, code, frozenValue, newValue, foundOn }]
+  derived      Json?    @db.JsonB // slice 37: [{ code, signedVersion }] the KPI definition each derived figure needed, as signed when the digest was built (signedVersion null: not signed, no figure shown); null on a digest built before slice 37
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById  String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt    DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById  String?  @map("updated_by_id") @db.Uuid
+
+  flags MisDigestFlag[]
+
+  @@map("mis_digest")
+}
+
+// One red flag that fired in a digest: its signal, the rule version it fired under, the severity and owner as they were then, the full count and up to 50 items (JSON).
+model MisDigestFlag {
+  id            String                @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  digestId      String                @map("digest_id") @db.Uuid
+  digest        MisDigest             @relation(fields: [digestId], references: [id])
+  signalCode    String                @map("signal_code") @db.VarChar(60)
+  ruleVersionId String                @map("rule_version_id") @db.Uuid
+  ruleVersion   MisRedFlagRuleVersion @relation(fields: [ruleVersionId], references: [id])
+  severity      String                @db.VarChar(8)
+  owner         Json                  @db.JsonB // the ownerAnswer shape, names included, as resolved when the digest was built
+  count         Int
+  items         Json                  @db.JsonB // at most 50, worst first
+  createdAt     DateTime              @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String                @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime              @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?               @map("updated_by_id") @db.Uuid
+
+  @@unique([digestId, signalCode])
+  @@index([ruleVersionId])
+  @@map("mis_digest_flag")
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+// The monthly MIS (Phase 2 slice 37): the KPI dictionary, the monthly pack, the doctor scorecards and their queries. Migration mis_monthly. Every table is append-only like slice 36's (his_app has
+// INSERT and SELECT only; guard triggers raise HIS44, or HIS09 for a signer who proposed or an answerer who asked). No patient_id column anywhere, so no PATIENT_MERGE_RULES entry. Staff and
+// department ids are plain UUID columns without a Prisma relation: the guards check them, and the staff and department models stay other modules'. A month is "YYYY-MM".
+// ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+// A definition proposed for the medical superintendent's signature: the subject of the approval request (kind mis.kpi_definition, subject_id = id). Departure from the spec's ten tables: the engine
+// needs a stored subject to hash and show, as billing keeps its changes; the signed version is copied from it when the request is approved.
+model MisKpiProposal {
+  id                String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code              String   @db.VarChar(60) // a key of KPIS (shared/src/kpi-rules.js)
+  meaning           String   @db.VarChar(1000)
+  numerator         String?  @db.VarChar(300)
+  denominator       String?  @db.VarChar(300)
+  exclusions        String?  @db.VarChar(1000)
+  target            Int?
+  formulaVersion    Int      @map("formula_version") // the catalogue's, set by the server at proposal time
+  reason            String   @db.VarChar(300)
+  proposedByStaffId String   @map("proposed_by_staff_id") @db.Uuid
+  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById       String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt         DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById       String?  @map("updated_by_id") @db.Uuid
+
+  @@index([code])
+  @@map("mis_kpi_proposal")
+}
+
+// One signed version of a KPI definition: version n follows n - 1, written in the transaction that approves the proposal, by the person who signed.
+model MisKpiDefinitionVersion {
+  id                String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code              String   @db.VarChar(60)
+  version           Int
+  meaning           String   @db.VarChar(1000)
+  numerator         String?  @db.VarChar(300)
+  denominator       String?  @db.VarChar(300)
+  exclusions        String?  @db.VarChar(1000)
+  target            Int?
+  formulaVersion    Int      @map("formula_version")
+  reason            String   @db.VarChar(300)
+  proposalId        String   @unique @map("proposal_id") @db.Uuid
+  proposedByStaffId String   @map("proposed_by_staff_id") @db.Uuid
+  signedByStaffId   String   @map("signed_by_staff_id") @db.Uuid
+  signedAt          DateTime @map("signed_at") @db.Timestamptz(6)
+  approvalRequestId String   @map("approval_request_id") @db.Uuid
+  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById       String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt         DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById       String?  @map("updated_by_id") @db.Uuid
+
+  @@unique([code, version])
+  @@map("mis_kpi_definition_version")
+}
+
+// The first month whose pack is LIVE (doctors see their scorecard from the build), with the reason; the latest one made before a pack is built decides its audience.
+model MisMonthlySetting {
+  id            String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  liveFromMonth String   @map("live_from_month") @db.VarChar(7)
+  reason        String   @db.VarChar(300)
+  setAt         DateTime @map("set_at") @db.Timestamptz(6)
+  setByStaffId  String   @map("set_by_staff_id") @db.Uuid
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?  @map("updated_by_id") @db.Uuid
+
+  @@index([setAt])
+  @@map("mis_monthly_setting")
+}
+
+// The pack of one month, built once on the 1st for the month before and never changed. SHADOW (the medical superintendent only) or LIVE (doctors from the build, readers after release_at).
+model MisMonthlyPack {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  month       String   @unique @db.VarChar(7)
+  builtAt     DateTime @map("built_at") @db.Timestamptz(6)
+  audience    String   @db.VarChar(6)
+  late        Boolean // built after 12:00 on the 1st
+  releaseAt   DateTime @map("release_at") @db.Timestamptz(6) // built_at + 3 days: the doctor window
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?  @map("updated_by_id") @db.Uuid
+
+  values      MisMonthlyValue[]
+  release     MisMonthlyRelease?
+  scorecards  MisScorecard[]
+  departments MisScorecardDepartmentValue[]
+
+  @@map("mis_monthly_pack")
+}
+
+// One hospital KPI of a pack. A number (value, numerator, denominator) only when status is SIGNED.
+model MisMonthlyValue {
+  id                String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  packId            String         @map("pack_id") @db.Uuid
+  pack              MisMonthlyPack @relation(fields: [packId], references: [id])
+  kpiCode           String         @map("kpi_code") @db.VarChar(60)
+  definitionVersion Int?           @map("definition_version") // the signed version in force at the build (null: none signed)
+  status            String         @db.VarChar(15) // SIGNED, UNSIGNED, NEEDS_RESIGNING, NO_SOURCE or NO_DATA
+  value             BigInt?
+  numerator         BigInt?
+  denominator       BigInt?
+  createdAt         DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById       String         @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt         DateTime       @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById       String?        @map("updated_by_id") @db.Uuid
+
+  @@unique([packId, kpiCode])
+  @@map("mis_monthly_value")
+}
+
+// The release of a pack: the job at the end of the window (released_by null) or the medical superintendent's Release now (early, with a reason). One per pack, LIVE packs only.
+model MisMonthlyRelease {
+  id                String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  packId            String         @unique @map("pack_id") @db.Uuid
+  pack              MisMonthlyPack @relation(fields: [packId], references: [id])
+  releasedAt        DateTime       @map("released_at") @db.Timestamptz(6)
+  early             Boolean
+  reason            String?        @db.VarChar(300)
+  releasedByStaffId String?        @map("released_by_staff_id") @db.Uuid
+  createdAt         DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById       String         @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt         DateTime       @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById       String?        @map("updated_by_id") @db.Uuid
+
+  @@map("mis_monthly_release")
+}
+
+// One doctor's scorecard in a pack, with the department the staff record had at the build.
+model MisScorecard {
+  id           String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  packId       String         @map("pack_id") @db.Uuid
+  pack         MisMonthlyPack @relation(fields: [packId], references: [id])
+  staffId      String         @map("staff_id") @db.Uuid
+  departmentId String?        @map("department_id") @db.Uuid
+  createdAt    DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById  String         @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt    DateTime       @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById  String?        @map("updated_by_id") @db.Uuid
+
+  values  MisScorecardValue[]
+  queries MisScorecardQuery[]
+
+  @@unique([packId, staffId])
+  @@index([staffId])
+  @@map("mis_scorecard")
+}
+
+model MisScorecardValue {
+  id                String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  scorecardId       String       @map("scorecard_id") @db.Uuid
+  scorecard         MisScorecard @relation(fields: [scorecardId], references: [id])
+  kpiCode           String       @map("kpi_code") @db.VarChar(60)
+  definitionVersion Int?         @map("definition_version")
+  status            String       @db.VarChar(15)
+  value             BigInt?
+  numerator         BigInt?
+  denominator       BigInt?
+  createdAt         DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById       String       @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt         DateTime     @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById       String?      @map("updated_by_id") @db.Uuid
+
+  @@unique([scorecardId, kpiCode])
+  @@map("mis_scorecard_value")
+}
+
+// The same KPI over a department's doctors, stored only when the department has at least 3 doctors with a scorecard that month, and only for a KPI with a signed definition.
+model MisScorecardDepartmentValue {
+  id           String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  packId       String         @map("pack_id") @db.Uuid
+  pack         MisMonthlyPack @relation(fields: [packId], references: [id])
+  departmentId String         @map("department_id") @db.Uuid
+  kpiCode      String         @map("kpi_code") @db.VarChar(60)
+  value        BigInt?
+  numerator    BigInt?
+  denominator  BigInt?
+  doctorCount  Int            @map("doctor_count")
+  createdAt    DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById  String         @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt    DateTime       @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById  String?        @map("updated_by_id") @db.Uuid
+
+  @@unique([packId, departmentId, kpiCode])
+  @@map("mis_scorecard_department_value")
+}
+
+// A doctor's query on their own scorecard, raised before release (at most 3 per scorecard).
+model MisScorecardQuery {
+  id              String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  scorecardId     String       @map("scorecard_id") @db.Uuid
+  scorecard       MisScorecard @relation(fields: [scorecardId], references: [id])
+  text            String       @db.VarChar(500)
+  raisedAt        DateTime     @map("raised_at") @db.Timestamptz(6)
+  raisedByStaffId String       @map("raised_by_staff_id") @db.Uuid
+  createdAt       DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById     String       @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt       DateTime     @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById     String?      @map("updated_by_id") @db.Uuid
+
+  answer MisScorecardQueryAnswer?
+
+  @@index([scorecardId])
+  @@map("mis_scorecard_query")
+}
+
+model MisScorecardQueryAnswer {
+  id                String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  queryId           String            @unique @map("query_id") @db.Uuid
+  query             MisScorecardQuery @relation(fields: [queryId], references: [id])
+  text              String            @db.VarChar(500)
+  answeredAt        DateTime          @map("answered_at") @db.Timestamptz(6)
+  answeredByStaffId String            @map("answered_by_staff_id") @db.Uuid
+  createdAt         DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById       String            @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt         DateTime          @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById       String?           @map("updated_by_id") @db.Uuid
+
+  @@map("mis_scorecard_query_answer")
+}

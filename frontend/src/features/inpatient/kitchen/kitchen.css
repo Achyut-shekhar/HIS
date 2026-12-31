@@ -1,0 +1,40 @@
+/* The kitchen list (slice 21): a full-width printout, initials and diet only. Printed from the screen's own copy by usePrint(). */
+.his-slip.his-kitchen {
+  max-width: none;
+  padding: 3mm;
+  border: none;
+}
+
+.his-kitchen h1 {
+  font-size: 15pt;
+  margin: 0 0 1mm;
+}
+
+.his-kitchen h2 {
+  font-size: 12pt;
+  margin: 4mm 0 1mm;
+}
+
+.his-kitchen-meta {
+  font-size: 10pt;
+  margin: 0 0 2mm;
+}
+
+.his-kitchen table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 10pt;
+}
+
+.his-kitchen th,
+.his-kitchen td {
+  border: 1px solid #000;
+  padding: 1mm 2mm;
+  text-align: left;
+  vertical-align: top;
+}
+
+.his-kitchen-mark {
+  font-weight: 800;
+  letter-spacing: 0.04em;
+}

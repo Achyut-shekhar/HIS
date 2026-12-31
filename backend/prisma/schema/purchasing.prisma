@@ -1,0 +1,88 @@
+// Slice 29 (docs/decisions/0033-pharmacy-stores.md), part 2: purchase orders (E4) and the goods receipt against an order (E5).
+// Quantities of an order are PACKS; stock (goods_receipt_line.quantity, the ledger) is UNITS: accepted packs x the order line's pack size.
+// The rules the database enforces (HIS38) are in migration 20261225110000_purchase_orders_receipts.
+
+// A purchase order to a vendor, delivered to the main store (ST6). Raising it IS asking for approval (kind pharmacy.purchase_order, subject_id = this row's id).
+// Status: WAITING, APPROVED, PARTLY_RECEIVED, RECEIVED, REJECTED, CANCELLED, SHORT_CLOSED.
+model PharmacyPurchaseOrder {
+  id           String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  number       String        @unique @db.VarChar(30)
+  status       String        @default("WAITING") @db.VarChar(15)
+  vendorId     String        @map("vendor_id") @db.Uuid
+  vendor       Vendor        @relation(fields: [vendorId], references: [id])
+  storeId      String        @map("store_id") @db.Uuid
+  store        PharmacyStore @relation(fields: [storeId], references: [id])
+  orderDate    DateTime      @map("order_date") @db.Date
+  expectedDate DateTime      @map("expected_date") @db.Date
+  note         String?       @db.VarChar(300)
+  totalPaise   BigInt        @map("total_paise")
+  closedReason String?       @map("closed_reason") @db.VarChar(200) // the reason of a cancel or a short-close
+  decidedAt    DateTime?     @map("decided_at") @db.Timestamptz(6)
+  version      Int           @default(0)
+  createdAt    DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById  String        @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt    DateTime      @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById  String?       @map("updated_by_id") @db.Uuid
+
+  lines    PharmacyPurchaseOrderLine[]
+  receipts GoodsReceipt[]
+
+  @@index([status, expectedDate])
+  @@index([vendorId])
+  @@index([createdAt])
+  @@map("pharmacy_purchase_order")
+}
+
+// One line of an order: the pack size and the rate per pack of the vendor's rate contract on the order date (never typed). accepted_packs counts the packs
+// received and accepted into stock so far; the database keeps it equal to the receipt batches' accepted packs and never above packs.
+model PharmacyPurchaseOrderLine {
+  id            String                @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orderId       String                @map("order_id") @db.Uuid
+  order         PharmacyPurchaseOrder @relation(fields: [orderId], references: [id])
+  itemId        String                @map("item_id") @db.Uuid
+  item          DrugItem              @relation(fields: [itemId], references: [id])
+  contractId    String                @map("contract_id") @db.Uuid
+  contract      PharmacyRateContract  @relation(fields: [contractId], references: [id])
+  packs         Int
+  packSize      Int                   @map("pack_size")
+  ratePackPaise BigInt                @map("rate_pack_paise")
+  acceptedPacks Int                   @default(0) @map("accepted_packs")
+  createdAt     DateTime              @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String                @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime              @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?               @map("updated_by_id") @db.Uuid
+
+  batches PharmacyReceiptBatch[]
+
+  @@unique([orderId, itemId])
+  @@index([itemId])
+  @@index([contractId])
+  @@map("pharmacy_purchase_order_line")
+}
+
+// One batch of a receipt against an order, exactly as the store keeper entered it: accepted, damaged, excess and rejected packs (ST8, ST9). Only accepted packs
+// are stocked (receipt_line_id: the goods receipt line and its ledger movement); damaged, excess and rejected packs are recorded and never stocked.
+model PharmacyReceiptBatch {
+  id            String                    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  receiptId     String                    @map("receipt_id") @db.Uuid
+  receipt       GoodsReceipt              @relation(fields: [receiptId], references: [id])
+  orderLineId   String                    @map("order_line_id") @db.Uuid
+  orderLine     PharmacyPurchaseOrderLine @relation(fields: [orderLineId], references: [id])
+  batchNo       String                    @map("batch_no") @db.VarChar(30)
+  expiryDate    DateTime                  @map("expiry_date") @db.Date
+  mrpPackPaise  BigInt                    @map("mrp_pack_paise")
+  acceptedPacks Int                       @map("accepted_packs")
+  damagedPacks  Int                       @map("damaged_packs")
+  excessPacks   Int                       @map("excess_packs")
+  rejectedPacks Int                       @map("rejected_packs")
+  receiptLineId String?                   @unique @map("receipt_line_id") @db.Uuid
+  receiptLine   GoodsReceiptLine?         @relation(fields: [receiptLineId], references: [id])
+  createdAt     DateTime                  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String                    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime                  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?                   @map("updated_by_id") @db.Uuid
+
+  @@unique([receiptId, orderLineId, batchNo])
+  @@index([orderLineId])
+  @@map("pharmacy_receipt_batch")
+}

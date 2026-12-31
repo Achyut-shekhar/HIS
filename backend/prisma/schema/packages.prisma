@@ -1,0 +1,202 @@
+// Packages and the payer at admission (Phase 2 slice 27, E2 and E3). The package master (a package, its dated versions with inclusions, and one
+// price per payer list per day, kin to tariffs), the package attached to an admission, and the proposals behind each change (a payer change, a
+// package change, an attach or a remove). Every proposal row is the subject of one approval request (the kind named on each model); the rows
+// change only by the decision on them, as a discharge credit does. Guard SQLSTATE HIS35; the SQL function ip_package_coverage is the one source
+// of truth for what a package covers (migration 20261223102000).
+
+// A package of care: a name, a status and a row version that moves with every approved change (a change is stale at decision when it moved).
+model BillingPackage {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code        String   @unique @db.VarChar(24) // ^[A-Z][A-Z0-9_-]{1,23}$
+  name        String   @db.VarChar(80)
+  description String?  @db.VarChar(500)
+  status      String   @default("ACTIVE") @db.VarChar(8) // ACTIVE, INACTIVE
+  version     Int      @default(0)
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?  @map("updated_by_id") @db.Uuid
+
+  versions          BillingPackageVersion[]
+  prices            BillingPackagePrice[]
+  changes           BillingPackageChange[]
+  admissionPackages IpAdmissionPackage[]
+
+  @@map("billing_package")
+}
+
+// One dated version: N bed days in a class or lower, and its inclusions. Insert-only (a bill keeps the version it was made with).
+model BillingPackageVersion {
+  id             String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  packageId      String         @map("package_id") @db.Uuid
+  package        BillingPackage @relation(fields: [packageId], references: [id])
+  versionNo      Int            @map("version_no")
+  validFrom      DateTime       @map("valid_from") @db.Date
+  bedDays        Int            @map("bed_days")
+  bedClass       String         @map("bed_class") @db.VarChar(12) // GENERAL, SEMI_PRIVATE, PRIVATE, HDU, ICU
+  exclusionsNote String?        @map("exclusions_note") @db.VarChar(500)
+  createdAt      DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById    String         @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt      DateTime       @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById    String?        @map("updated_by_id") @db.Uuid
+
+  inclusions        BillingPackageInclusion[]
+  admissionPackages IpAdmissionPackage[]
+
+  @@unique([packageId, versionNo])
+  @@index([packageId, validFrom])
+  @@map("billing_package_version")
+}
+
+// What a version includes. kind SERVICE (a billable service, limit = a quantity), CATEGORY (a service category, limit = paise), MEDICINES (ward medicines
+// and OT items, limit = paise) or BED_DAYS (limit = the version's bed days); a null limit is no limit. Insert-only.
+model BillingPackageInclusion {
+  id          String                @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  versionId   String                @map("version_id") @db.Uuid
+  version     BillingPackageVersion @relation(fields: [versionId], references: [id])
+  kind        String                @db.VarChar(9)
+  serviceId   String?               @map("service_id") @db.Uuid
+  service     BillableService?      @relation(fields: [serviceId], references: [id])
+  category    String?               @db.VarChar(14)
+  limitValue  BigInt?               @map("limit_value")
+  createdAt   DateTime              @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String                @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime              @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?               @map("updated_by_id") @db.Uuid
+
+  @@index([versionId])
+  @@index([serviceId])
+  @@map("billing_package_inclusion")
+}
+
+// The price of a package for a payer list over [valid_from, valid_to): one per (package, list) on any day (exclusion constraint billing_package_price_no_overlap).
+// valid_to is the only column the app may UPDATE, once (a new price ends the open one the day before).
+model BillingPackagePrice {
+  id          String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  packageId   String         @map("package_id") @db.Uuid
+  package     BillingPackage @relation(fields: [packageId], references: [id])
+  priceListId String         @map("price_list_id") @db.Uuid
+  priceList   PriceList      @relation(fields: [priceListId], references: [id])
+  pricePaise  BigInt         @map("price_paise")
+  validFrom   DateTime       @map("valid_from") @db.Date
+  validTo     DateTime?      @map("valid_to") @db.Date
+  createdAt   DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String         @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime       @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?        @map("updated_by_id") @db.Uuid
+
+  @@index([packageId, priceListId, validFrom])
+  @@index([priceListId])
+  @@map("billing_package_price")
+}
+
+// A proposed package change (kind billing.package_change, subject_id = this row's id): PACKAGE_CREATE, VERSION_ADD, PRICE_SET or PACKAGE_DEACTIVATE.
+// `body` is the validated request without its reason; package_version is the package's row version the proposer saw. One pending change per package.
+model BillingPackageChange {
+  id             String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  op             String          @db.VarChar(18)
+  packageId      String?         @map("package_id") @db.Uuid // null for PACKAGE_CREATE
+  package        BillingPackage? @relation(fields: [packageId], references: [id])
+  code           String?         @db.VarChar(24) // PACKAGE_CREATE: the code asked for
+  packageVersion Int?            @map("package_version")
+  body           Json            @db.JsonB
+  reason         String          @db.VarChar(300)
+  status         String          @default("PENDING") @db.VarChar(9) // PENDING, APPROVED, REJECTED, WITHDRAWN
+  decidedAt      DateTime?       @map("decided_at") @db.Timestamptz(6)
+  version        Int             @default(0)
+  createdAt      DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById    String          @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt      DateTime        @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById    String?         @map("updated_by_id") @db.Uuid
+
+  @@unique([packageId], map: "billing_package_change_one_pending", where: raw("((status)::text = 'PENDING'::text)"))
+  @@unique([code], map: "billing_package_change_one_pending_code", where: raw("(((status)::text = 'PENDING'::text) AND (code IS NOT NULL))"))
+  @@map("billing_package_change")
+}
+
+// A proposed change of an admission's payer before its first charge (kind billing.payer_change, subject_id = this row's id).
+model IpPayerChange {
+  id              String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  admissionId     String    @map("admission_id") @db.Uuid
+  admission       Admission @relation(fields: [admissionId], references: [id])
+  patientId       String    @map("patient_id") @db.Uuid
+  patient         Patient   @relation(fields: [patientId], references: [id])
+  fromPriceListId String    @map("from_price_list_id") @db.Uuid
+  fromPriceList   PriceList @relation("PayerChangeFrom", fields: [fromPriceListId], references: [id])
+  toPriceListId   String    @map("to_price_list_id") @db.Uuid
+  toPriceList     PriceList @relation("PayerChangeTo", fields: [toPriceListId], references: [id])
+  reason          String    @db.VarChar(300)
+  status          String    @default("PENDING") @db.VarChar(9) // PENDING, APPROVED, REJECTED, WITHDRAWN
+  decidedAt       DateTime? @map("decided_at") @db.Timestamptz(6)
+  version         Int       @default(0)
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById     String    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt       DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById     String?   @map("updated_by_id") @db.Uuid
+
+  @@unique([admissionId], map: "ip_payer_change_one_pending", where: raw("((status)::text = 'PENDING'::text)"))
+  @@index([patientId])
+  @@map("ip_payer_change")
+}
+
+// The package on an admission: the version in force on the admission date and the payer's price frozen then. At most one PENDING or ACTIVE per admission.
+// It changes only by the decision on its ip_package_change (PENDING to ACTIVE or REJECTED, ACTIVE to REMOVED). While ACTIVE it enters the admission's
+// net charges (admission_net_charges_paise): the package price, less what ip_package_coverage covers.
+model IpAdmissionPackage {
+  id               String                @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  admissionId      String                @map("admission_id") @db.Uuid
+  admission        Admission             @relation(fields: [admissionId], references: [id])
+  patientId        String                @map("patient_id") @db.Uuid
+  patient          Patient               @relation(fields: [patientId], references: [id])
+  packageId        String                @map("package_id") @db.Uuid
+  package          BillingPackage        @relation(fields: [packageId], references: [id])
+  packageVersionId String                @map("package_version_id") @db.Uuid
+  packageVersion   BillingPackageVersion @relation(fields: [packageVersionId], references: [id])
+  priceListId      String                @map("price_list_id") @db.Uuid
+  priceList        PriceList             @relation(fields: [priceListId], references: [id])
+  pricePaise       BigInt                @map("price_paise")
+  status           String                @default("PENDING") @db.VarChar(8) // PENDING, ACTIVE, REMOVED, REJECTED
+  reason           String                @db.VarChar(300)
+  activatedAt      DateTime?             @map("activated_at") @db.Timestamptz(6)
+  endedAt          DateTime?             @map("ended_at") @db.Timestamptz(6)
+  version          Int                   @default(0)
+  createdAt        DateTime              @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById      String                @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt        DateTime              @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById      String?               @map("updated_by_id") @db.Uuid
+
+  changes IpPackageChange[]
+  ipBills IpBill[]
+
+  @@unique([admissionId], map: "ip_admission_package_one_live", where: raw("((status)::text = ANY (ARRAY[('PENDING'::character varying)::text, ('ACTIVE'::character varying)::text]))"))
+  @@index([patientId])
+  @@index([packageId])
+  @@index([packageVersionId])
+  @@index([priceListId])
+  @@map("ip_admission_package")
+}
+
+// A proposed attach or remove (kind billing.package_attach, subject_id = this row's id): ATTACH of a PENDING admission package, REMOVE of an ACTIVE one.
+model IpPackageChange {
+  id                 String             @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  admissionId        String             @map("admission_id") @db.Uuid
+  admission          Admission          @relation(fields: [admissionId], references: [id])
+  patientId          String             @map("patient_id") @db.Uuid
+  patient            Patient            @relation(fields: [patientId], references: [id])
+  operation          String             @db.VarChar(6) // ATTACH, REMOVE
+  admissionPackageId String             @map("admission_package_id") @db.Uuid
+  admissionPackage   IpAdmissionPackage @relation(fields: [admissionPackageId], references: [id])
+  reason             String             @db.VarChar(300)
+  status             String             @default("PENDING") @db.VarChar(9) // PENDING, APPROVED, REJECTED, WITHDRAWN
+  decidedAt          DateTime?          @map("decided_at") @db.Timestamptz(6)
+  version            Int                @default(0)
+  createdAt          DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById        String             @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt          DateTime           @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById        String?            @map("updated_by_id") @db.Uuid
+
+  @@unique([admissionId], map: "ip_package_change_one_pending", where: raw("((status)::text = 'PENDING'::text)"))
+  @@index([admissionPackageId])
+  @@index([patientId])
+  @@map("ip_package_change")
+}

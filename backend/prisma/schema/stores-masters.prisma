@@ -1,0 +1,179 @@
+// Slice 29 (docs/decisions/0033-pharmacy-stores.md), part 1: stores kinds, reorder levels, rate contracts, the purchase and adjustment approval limits and
+// non-formulary use. The purchase orders, receipts, indents, issues and counts are other parts of the slice (their own schema files).
+
+// A store's kind (E1): MAIN holds what the vendors deliver, PHARMACY and OT are the dispensing stores, TRANSIT holds stock issued to a store and not yet received.
+enum PharmacyStoreKind {
+  MAIN
+  PHARMACY
+  OT
+  TRANSIT
+
+  @@map("pharmacy_store_kind")
+}
+
+// The reorder and maximum level of one item in one store (E2, ST16): set directly by pharmacy.reorder.set holders, audited, never for TRANSIT. Units, not packs.
+model PharmacyReorderLevel {
+  id           String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  storeId      String        @map("store_id") @db.Uuid
+  store        PharmacyStore @relation(fields: [storeId], references: [id])
+  itemId       String        @map("item_id") @db.Uuid
+  item         DrugItem      @relation(fields: [itemId], references: [id])
+  reorderLevel Int           @map("reorder_level")
+  maxLevel     Int           @map("max_level")
+  version      Int           @default(0)
+  createdAt    DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById  String        @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt    DateTime      @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById  String?       @map("updated_by_id") @db.Uuid
+
+  @@unique([storeId, itemId])
+  @@index([itemId])
+  @@map("pharmacy_reorder_level")
+}
+
+// A contract with a vendor for an item (E3): the pack size and the rate per pack (landed cost, tax included, ST5) between two dates. At most one per vendor and item on any day
+// (an exclusion constraint). A row starts only by an approved CREATE change and ends (valid_to) only by an approved END change, decided in the same transaction.
+model PharmacyRateContract {
+  id            String                      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  vendorId      String                      @map("vendor_id") @db.Uuid
+  vendor        Vendor                      @relation(fields: [vendorId], references: [id])
+  itemId        String                      @map("item_id") @db.Uuid
+  item          DrugItem                    @relation(fields: [itemId], references: [id])
+  packSize      Int                         @map("pack_size")
+  ratePackPaise BigInt                      @map("rate_pack_paise")
+  validFrom     DateTime                    @map("valid_from") @db.Date
+  validTo       DateTime?                   @map("valid_to") @db.Date
+  changeId      String?                     @unique @map("change_id") @db.Uuid // the approved CREATE that started this row (null for a seeded contract)
+  change        PharmacyRateContractChange? @relation("RateContractStartedBy", fields: [changeId], references: [id])
+  createdAt     DateTime                    @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String                      @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime                    @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?                     @map("updated_by_id") @db.Uuid
+
+  endChanges PharmacyRateContractChange[] @relation("RateContractEndedBy")
+  orderLines PharmacyPurchaseOrderLine[] // slice 29, part 2: the lines that took their rate from this contract
+
+  @@index([vendorId, itemId])
+  @@index([itemId])
+  @@map("pharmacy_rate_contract")
+}
+
+// A proposed change of the contracts (kind pharmacy.rate_contract, subject_id = this row's id): op CREATE (a new contract) or END (an existing one ends on valid_to).
+model PharmacyRateContractChange {
+  id            String                @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  op            String                @db.VarChar(6)
+  contractId    String?               @map("contract_id") @db.Uuid // END: the contract to end
+  contract      PharmacyRateContract? @relation("RateContractEndedBy", fields: [contractId], references: [id])
+  vendorId      String                @map("vendor_id") @db.Uuid
+  vendor        Vendor                @relation(fields: [vendorId], references: [id])
+  itemId        String                @map("item_id") @db.Uuid
+  item          DrugItem              @relation(fields: [itemId], references: [id])
+  packSize      Int?                  @map("pack_size") // CREATE only
+  ratePackPaise BigInt?               @map("rate_pack_paise") // CREATE only
+  validFrom     DateTime?             @map("valid_from") @db.Date // CREATE only
+  validTo       DateTime?             @map("valid_to") @db.Date // CREATE: optional end; END: the last valid day
+  note          String?               @db.VarChar(300)
+  status        String                @default("PENDING") @db.VarChar(9)
+  decidedAt     DateTime?             @map("decided_at") @db.Timestamptz(6)
+  version       Int                   @default(0)
+  createdAt     DateTime              @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String                @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime              @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?               @map("updated_by_id") @db.Uuid
+
+  started PharmacyRateContract? @relation("RateContractStartedBy")
+
+  @@unique([contractId], map: "pharmacy_rate_contract_change_one_pending_end", where: raw("(((status)::text = 'PENDING'::text) AND ((op)::text = 'END'::text))"))
+  @@index([vendorId, itemId])
+  @@index([contractId])
+  @@index([status, createdAt])
+  @@map("pharmacy_rate_contract_change")
+}
+
+// The most a role may approve for a purchase order or a stock adjustment (E10, ST2, ST3): the shape of billing_approval_limit (max_paise NULL = no limit; a role with no
+// current row cannot approve; one row per role and scope on any day). A change starts a row from its valid_from and ends the open one the day before. role_code is no foreign key.
+model PharmacyApprovalLimit {
+  id          String               @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  roleCode    String               @map("role_code") @db.VarChar(40)
+  scope       String               @db.VarChar(16)
+  maxPaise    BigInt?              @map("max_paise")
+  validFrom   DateTime             @map("valid_from") @db.Date
+  validTo     DateTime?            @map("valid_to") @db.Date
+  changeId    String?              @unique @map("change_id") @db.Uuid
+  change      PharmacyLimitChange? @relation(fields: [changeId], references: [id])
+  createdAt   DateTime             @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String               @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime             @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?              @map("updated_by_id") @db.Uuid
+
+  @@index([roleCode, scope])
+  @@map("pharmacy_approval_limit")
+}
+
+// A proposed change of one role's purchase or adjustment limit (kind pharmacy.approval_limit_change, subject_id = this row's id): the materials manager proposes, the
+// medical superintendent approves.
+model PharmacyLimitChange {
+  id          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  roleCode    String    @map("role_code") @db.VarChar(40)
+  scope       String    @db.VarChar(16)
+  maxPaise    BigInt?   @map("max_paise")
+  validFrom   DateTime  @map("valid_from") @db.Date // the first day the new limit holds (the day of approval at the earliest)
+  reason      String    @db.VarChar(300)
+  status      String    @default("PENDING") @db.VarChar(9)
+  decidedAt   DateTime? @map("decided_at") @db.Timestamptz(6)
+  version     Int       @default(0)
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?   @map("updated_by_id") @db.Uuid
+
+  limit PharmacyApprovalLimit?
+
+  @@unique([roleCode, scope], map: "pharmacy_limit_change_one_pending", where: raw("((status)::text = 'PENDING'::text)"))
+  @@map("pharmacy_limit_change")
+}
+
+// The amount a limited approval (pharmacy.purchase_order, pharmacy.stock_adjustment) is checked against, written by the kind's service when it raises the request
+// (recordLimitedAmount in the module's limits helper) and never changed: the database refuses to approve such a request above the decider's limit (HIS37) or with no
+// amount recorded. kind is the approval kind, subject_id the request's subject.
+model PharmacyLimitedAmount {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  kind        String   @db.VarChar(40)
+  subjectId   String   @map("subject_id") @db.Uuid
+  amountPaise BigInt   @map("amount_paise")
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?  @map("updated_by_id") @db.Uuid
+
+  @@unique([kind, subjectId])
+  @@map("pharmacy_limited_amount")
+}
+
+// A doctor's request to use a medicine that is in the item master but not in the formulary, for the patient of one current encounter (E2, ST4); kind
+// pharmacy.non_formulary_use, subject_id = this row's id. Approved by the medical superintendent, it lets the item be prescribed or ordered for that patient until the
+// encounter ends or 30 days pass (pharmacy_non_formulary_valid). It follows the encounter, so the patient merge keeps it frozen with the prescription.
+model PharmacyNonFormularyUse {
+  id            String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  patientId     String    @map("patient_id") @db.Uuid
+  patient       Patient   @relation(fields: [patientId], references: [id])
+  encounterId   String    @map("encounter_id") @db.Uuid
+  encounter     Encounter @relation(fields: [encounterId], references: [id])
+  encounterKind String    @map("encounter_kind") @db.VarChar(9)
+  itemId        String    @map("item_id") @db.Uuid
+  item          DrugItem  @relation(fields: [itemId], references: [id])
+  reason        String    @db.VarChar(500)
+  status        String    @default("PENDING") @db.VarChar(9)
+  decidedAt     DateTime? @map("decided_at") @db.Timestamptz(6)
+  version       Int       @default(0)
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?   @map("updated_by_id") @db.Uuid
+
+  @@unique([encounterId, itemId], map: "pharmacy_non_formulary_use_one_pending", where: raw("((status)::text = 'PENDING'::text)"))
+  @@index([patientId])
+  @@index([itemId, status])
+  @@index([status, createdAt])
+  @@map("pharmacy_non_formulary_use")
+}

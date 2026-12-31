@@ -1,0 +1,96 @@
+// Facilities (slice 32, Facilities 2): preventive maintenance, calibration and breakdowns of the asset register. Hand-written SQL in migration 20261228121000_facilities_upkeep: the CHECKs,
+// the partial unique index (one open breakdown per asset), the guards (HIS41), the deferred checks that keep an asset's status, its open breakdown and its radiology machine in step, audit and grants.
+// The radiology column rad_machine.out_of_service_since and the booking guard are in migration 20261228120000_radiology_out_of_service.
+
+enum FacDoneByKind {
+  INTERNAL
+  VENDOR
+
+  @@map("fac_done_by_kind")
+}
+
+enum FacPmResult {
+  OK
+  NEEDS_REPAIR
+
+  @@map("fac_pm_result")
+}
+
+enum FacCalibrationResult {
+  PASS
+  FAIL
+
+  @@map("fac_calibration_result")
+}
+
+// One preventive maintenance done on an asset (insert only). Done by one of our staff or by a vendor (exactly one of the two).
+model FacPmRecord {
+  id            String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  assetId       String        @map("asset_id") @db.Uuid
+  asset         FacAsset      @relation(fields: [assetId], references: [id])
+  doneOn        DateTime      @map("done_on") @db.Date
+  doneByKind    FacDoneByKind @map("done_by_kind")
+  doneByStaffId String?       @map("done_by_staff_id") @db.Uuid
+  doneByStaff   Staff?        @relation("FacPmDoneBy", fields: [doneByStaffId], references: [id])
+  vendorName    String?       @map("vendor_name") @db.VarChar(120)
+  notes         String        @db.VarChar(1000)
+  result        FacPmResult
+  createdAt     DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String        @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime      @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?       @map("updated_by_id") @db.Uuid
+
+  @@index([assetId, doneOn])
+  @@map("fac_pm_record")
+}
+
+// One calibration (insert only). valid_until is done on + the asset's interval for a PASS, null for a FAIL.
+model FacCalibration {
+  id            String               @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  assetId       String               @map("asset_id") @db.Uuid
+  asset         FacAsset             @relation(fields: [assetId], references: [id])
+  doneOn        DateTime             @map("done_on") @db.Date
+  agency        String               @db.VarChar(120)
+  certificateNo String               @map("certificate_no") @db.VarChar(60)
+  result        FacCalibrationResult
+  validUntil    DateTime?            @map("valid_until") @db.Date
+  createdAt     DateTime             @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String               @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime             @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?              @map("updated_by_id") @db.Uuid
+
+  breakdowns FacBreakdown[]
+
+  @@index([assetId, doneOn])
+  @@map("fac_calibration")
+}
+
+// A breakdown: open while repaired_at is null (one per asset: the partial unique index). Its start may be up to 24 hours back; the asset is OUT_OF_SERVICE while it is open.
+model FacBreakdown {
+  id              String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  assetId         String          @map("asset_id") @db.Uuid
+  asset           FacAsset        @relation(fields: [assetId], references: [id])
+  startedAt       DateTime        @default(now()) @map("started_at") @db.Timestamptz(6)
+  description     String          @db.VarChar(1000)
+  requestId       String?         @map("request_id") @db.Uuid
+  request         FacRequest?     @relation(fields: [requestId], references: [id])
+  calibrationId   String?         @map("calibration_id") @db.Uuid
+  calibration     FacCalibration? @relation(fields: [calibrationId], references: [id])
+  expectedBackAt  DateTime?       @map("expected_back_at") @db.Timestamptz(6)
+  repairedAt      DateTime?       @map("repaired_at") @db.Timestamptz(6)
+  actionTaken     String?         @map("action_taken") @db.VarChar(1000)
+  doneByKind      FacDoneByKind?  @map("done_by_kind")
+  doneByStaffId   String?         @map("done_by_staff_id") @db.Uuid
+  doneByStaff     Staff?          @relation("FacBreakdownDoneBy", fields: [doneByStaffId], references: [id])
+  vendorName      String?         @map("vendor_name") @db.VarChar(120)
+  version         Int             @default(0)
+  createdAt       DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById     String          @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt       DateTime        @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById     String?         @map("updated_by_id") @db.Uuid
+
+  @@unique([assetId], map: "fac_breakdown_one_open", where: raw("repaired_at IS NULL"))
+  @@index([assetId, startedAt])
+  @@index([requestId])
+  @@map("fac_breakdown")
+}

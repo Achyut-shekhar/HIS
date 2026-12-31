@@ -1,0 +1,290 @@
+// HR identity: who works here, in what designation, and whether they may log in.
+// Phase 0 keeps only what login needs; rosters, leave and training come later.
+
+enum HrStaffStatus {
+  ACTIVE
+  NOTICE // serving notice: keeps access until accessEndsAt
+  SUSPENDED
+  EXITED
+
+  @@map("hr_staff_status")
+}
+
+model Designation {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code        String   @unique @db.VarChar(32)
+  name        String   @db.VarChar(200)
+  active      Boolean  @default(true)
+  version     Int      @default(0)
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?  @map("updated_by_id") @db.Uuid
+
+  staff                Staff[]
+  suggestedRoles       DesignationRole[]
+  trainingRequirements HrTrainingRequirement[] // slice 31: the mandatory list
+
+  @@map("designation")
+}
+
+// The roles suggested for a staff member's designation (IT still chooses what
+// to grant). Seeded by the platform seed; no screen edits it in Phase 0, and
+// the app may only read and add rows (never change or delete one).
+model DesignationRole {
+  designationId String      @map("designation_id") @db.Uuid
+  designation   Designation @relation(fields: [designationId], references: [id])
+  roleId        String      @map("role_id") @db.Uuid
+  role          Role        @relation(fields: [roleId], references: [id])
+  createdAt     DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String      @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime    @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?     @map("updated_by_id") @db.Uuid
+
+  @@id([designationId, roleId])
+  @@index([roleId])
+  @@map("designation_role")
+}
+
+model Staff {
+  id              String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  employeeNo      String        @unique @map("employee_no") @db.VarChar(32)
+  fullName        String        @map("full_name") @db.VarChar(200)
+  designationId   String        @map("designation_id") @db.Uuid
+  designation     Designation   @relation(fields: [designationId], references: [id])
+  departmentId    String?       @map("department_id") @db.Uuid
+  department      Department?   @relation(fields: [departmentId], references: [id])
+  status          HrStaffStatus @default(ACTIVE)
+  joinedOn        DateTime      @map("joined_on") @db.Date
+  lastWorkingDate DateTime?     @map("last_working_date") @db.Date
+  version         Int           @default(0)
+  createdAt       DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById     String        @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt       DateTime      @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById     String?       @map("updated_by_id") @db.Uuid
+
+  user User?
+
+  // Alerts (slice 34): alerts that name this person, that they acknowledged or were told of, the events they wrote and the acknowledgement times they set.
+  alertsNamed        Alert[]           @relation("AlertNamed")
+  alertsAcknowledged Alert[]           @relation("AlertAcknowledgedBy")
+  alertRecipients    AlertRecipient[]  @relation("AlertRecipientStaff")
+  alertEvents        AlertEvent[]      @relation("AlertEventBy")
+  alertSettingsSet   AlertAckSetting[] @relation("AlertSettingSetBy")
+
+  // Incidents (slice 34): reported, graded, investigated, recorded and closed by this person; actions they own or dropped; timeline events they wrote.
+  incidentsReported       QaIncident[]       @relation("QaIncidentReportedBy")
+  incidentsGraded         QaIncident[]       @relation("QaIncidentGradedBy")
+  incidentsInvestigated   QaIncident[]       @relation("QaIncidentInvestigator")
+  incidentsFindingsBy     QaIncident[]       @relation("QaIncidentFindingsBy")
+  incidentsClosed         QaIncident[]       @relation("QaIncidentClosedBy")
+  incidentActionsOwned    QaIncidentAction[] @relation("QaIncidentActionOwner")
+  incidentActionsDropped  QaIncidentAction[] @relation("QaIncidentActionDroppedBy")
+  incidentEvents          QaIncidentEvent[]  @relation("QaIncidentEventBy")
+
+  // Feedback and complaints (slice 35): links this person made or that name them as the doctor, responses naming them as the doctor, complaints they recorded, replied to,
+  // closed or withdrew, and timeline events they wrote.
+  feedbackLinksMade         QaFeedbackLink[]     @relation("QaFeedbackLinkMadeBy")
+  feedbackLinksAsDoctor     QaFeedbackLink[]     @relation("QaFeedbackLinkDoctor")
+  feedbackResponsesAsDoctor QaFeedbackResponse[] @relation("QaFeedbackResponseDoctor")
+  complaintsRecorded        QaComplaint[]        @relation("QaComplaintRecordedBy")
+  complaintsReplied         QaComplaint[]        @relation("QaComplaintRepliedBy")
+  complaintsClosed          QaComplaint[]        @relation("QaComplaintClosedBy")
+  complaintsWithdrawn       QaComplaint[]        @relation("QaComplaintWithdrawnBy")
+  complaintEvents           QaComplaintEvent[]   @relation("QaComplaintEventBy")
+
+  // Facilities (slice 32): maintenance requests this person raised, works, finished or closed, and the events they wrote.
+  facRequestsRaised FacRequest[]      @relation("FacRequestRaisedBy")
+  facRequestsWorked FacRequest[]      @relation("FacRequestAssignee")
+  facRequestsDone   FacRequest[]      @relation("FacRequestDoneBy")
+  facRequestsClosed FacRequest[]      @relation("FacRequestClosedBy")
+  facRequestEvents  FacRequestEvent[] @relation("FacRequestEventBy")
+  facPmRecords      FacPmRecord[]   @relation("FacPmDoneBy")
+  facBreakdowns     FacBreakdown[]  @relation("FacBreakdownDoneBy")
+  // Facilities (slice 33): cleaning rounds this person did, inspected, cancelled or asked for.
+  facCleanRoundsDone      FacCleanRound[] @relation("FacCleanRoundDoneBy")
+  facCleanRoundsInspected FacCleanRound[] @relation("FacCleanRoundInspectedBy")
+  facCleanRoundsCancelled FacCleanRound[] @relation("FacCleanRoundCancelledBy")
+  facCleanRoundsRequested FacCleanRound[] @relation("FacCleanRoundRequestedBy")
+  // Facilities (slice 33): biomedical waste this person recorded, voided or handed over.
+  facWasteEntriesRecorded FacWasteEntry[] @relation("FacWasteEntryRecordedBy")
+  facWasteEntriesVoided   FacWasteEntry[] @relation("FacWasteEntryVoidedBy")
+  facWasteHandovers       FacWasteHandover[] @relation("FacWasteHandoverBy")
+  // Facilities (slice 33): licences and duties this person owns, and what they recorded.
+  facLicencesOwned        FacLicence[]       @relation("FacLicenceOwner")
+  facLicencesSurrendered  FacLicence[]       @relation("FacLicenceSurrenderedBy")
+  facLicenceTerms         FacLicenceTerm[]   @relation("FacLicenceTermRecordedBy")
+  facRenewalsStarted      FacLicenceRenewal[] @relation("FacRenewalStartedBy")
+  facRenewalsClosed       FacLicenceRenewal[] @relation("FacRenewalClosedBy")
+  facDutiesOwned          FacStatutoryDuty[] @relation("FacDutyOwner")
+  facDutiesDeactivated    FacStatutoryDuty[] @relation("FacDutyDeactivatedBy")
+  facDutyDone             FacStatutoryDone[] @relation("FacDutyDoneRecordedBy")
+
+  // Professional registrations (medical, nursing, pharmacy council numbers).
+  registrations ProfessionalRegistration[]
+
+  // Billing: doctor-specific prices and the change lines that propose them.
+  tariffs           Tariff[]
+  tariffChangeLines TariffChangeLine[]
+
+  // OPD: visits seen by this doctor, consultation notes, and charges/exceptions priced for them.
+  encounters         Encounter[]
+  consultationNotes  ConsultationNote[]
+  charges            Charge[]
+  chargeExceptions   ChargeException[]
+  clinicalOrders     ClinicalOrder[]
+  prescriptions      Prescription[]
+  dispenseBounces    DispenseBounce[]
+  h1Prescribed       H1Register[]       @relation("H1RegisterPrescriber")
+  narcoticPrescribed NarcoticRegister[] @relation("NarcoticRegisterPrescriber")
+
+  // Visit outcomes decided, referrals to this doctor, admissions under this consultant (slice 7).
+  visitOutcomes          VisitOutcome[]
+  referralsToDoctor      OpdReferral[]               @relation("ReferralToDoctor")
+  scheduleSessions       OpdScheduleSession[]        @relation("ScheduleDoctor")
+  unavailability         OpdDoctorUnavailable[]      @relation("UnavailableDoctor")
+  appointments           OpdAppointment[]            @relation("AppointmentDoctor")
+  admissionsConsulting   AdmissionRequest[]
+  admissionsConsultant   Admission[]
+  roundNotes             IpRoundNote[]
+  roundNoteVersions      IpRoundNoteVersion[]
+  ipObservationsRecorded IpObservation[]             @relation("IpObservationRecorder")
+  ipObservationsErrored  IpObservation[]             @relation("IpObservationError")
+  ipEwsReviews           IpEwsReview[]
+  ipFluidsRecorded       IpFluidEntry[]              @relation("IpFluidRecorder")
+  ipFluidsErrored        IpFluidEntry[]              @relation("IpFluidError")
+  ipDevicesInserted      IpDeviceEpisode[]           @relation("DeviceInsertedBy")
+  ipDevicesRecorded      IpDeviceEpisode[]           @relation("DeviceRecordedBy")
+  ipDevicesRemoved       IpDeviceEpisode[]           @relation("DeviceRemovedBy")
+  ipDevicesErrored       IpDeviceEpisode[]           @relation("DeviceErrorBy")
+  dischargeAdvised       IpDischargeAdvice[]         @relation("DischargeAdvisedBy")
+  dischargeWithdrawn     IpDischargeAdvice[]         @relation("DischargeWithdrawnBy")
+  summariesDrafted       IpDischargeSummaryVersion[] @relation("SummaryDraftedBy")
+  summariesSigned        IpDischargeSummaryVersion[] @relation("SummarySignedBy")
+  clearancesRecorded     IpDischargeClearance[]      @relation("ClearanceRecordedBy")
+  gatePassesIssued       IpGatePass[]                @relation("GatePassIssuedBy")
+  gatePassesUsed         IpGatePass[]                @relation("GatePassUsedBy")
+  admissionEndsRecorded  AdmissionEnd[]              @relation("AdmissionEndRecordedBy")
+
+  endRecordsRecorded        IpEndRecord[]            @relation("EndRecordRecordedBy")
+  endRecordsWithdrawn       IpEndRecord[]            @relation("EndRecordWithdrawnBy")
+  endRecordsVoided          IpEndRecord[]            @relation("EndRecordVoidedBy")
+  lamaCounselled            IpLamaDetail[]           @relation("LamaCounselledBy")
+  lamaWitnessed             IpLamaDetail[]           @relation("LamaWitness")
+  abscondsAcknowledged      IpAbscondDetail[]        @relation("AbscondAcknowledgedBy")
+  deathRelativesInformed    IpDeathDetail[]          @relation("DeathRelativesInformedBy")
+  deathBodiesLeft           IpDeathDetail[]          @relation("DeathBodyLeftBy")
+  deathCertificatesSigned   IpDeathCertificate[]     @relation("DeathCertificateSignedBy")
+  bodiesHandedOver          IpBodyHandover[]         @relation("BodyHandedBy")
+  bodyHandoversWitnessed    IpBodyHandover[]         @relation("BodyHandoverWitness")
+  deathRegistrationsMade    IpDeathRegistration[]    @relation("DeathRegistrationRecordedBy")
+  deathVoidsProposed        IpDeathVoidProposal[]    @relation("DeathVoidProposedBy")
+  caseReviewsClosed         CaseReview[]             @relation("CaseReviewClosedBy")
+  caseReviewActionsOwned    CaseReviewAction[]       @relation("CaseReviewActionOwner")
+  caseReviewAddenda         CaseReviewAddendum[]     @relation("CaseReviewAddendumBy")
+  mrdFilesReceived          MrdChart[]               @relation("MrdChartFileReceivedBy") // slice 26
+  mrdChartsClosed           MrdChart[]               @relation("MrdChartClosedBy")
+  mrdChartEvents            MrdChartEvent[]          @relation("MrdChartEventBy")
+  mrdChartExceptions        MrdChartException[]      @relation("MrdChartExceptionBy")
+  mrdRetentionRulesApproved MrdRetentionRule[]       @relation("MrdRetentionRuleApprovedBy")
+  mrdReopensProposed        MrdChartReopenProposal[] @relation("MrdReopenProposedBy") // slice 26, reopening, retention and release
+  mrdRetentionsProposed     MrdRetentionProposal[]   @relation("MrdRetentionProposedBy")
+  releasesRequested         RecordRelease[]          @relation("RecordReleaseRequestedBy")
+  releasesDecided           RecordRelease[]          @relation("RecordReleaseDecidedBy")
+  releasesCancelled         RecordRelease[]          @relation("RecordReleaseCancelledBy")
+  releasesReleased          RecordRelease[]          @relation("RecordReleaseReleasedBy")
+  clearancesUndone          IpDischargeClearance[]   @relation("ClearanceUndoneBy")
+  ipRisksAssessed           IpRiskAssessment[]       @relation("IpRiskAssessor")
+  ipRisksErrored            IpRiskAssessment[]       @relation("IpRiskError")
+  ipHandoversSubmitted      IpHandover[]             @relation("IpHandoverSubmitter")
+  ipHandoversAccepted       IpHandover[]             @relation("IpHandoverAccepter")
+  ipHandoversClosed         IpHandover[]             @relation("IpHandoverCloser")
+  ipHandoverNotes           IpHandoverNote[]         @relation("IpHandoverNoteWriter")
+  ipHandoverAddenda         IpHandoverAddendum[]     @relation("IpHandoverAddendumWriter")
+  ipDietOrders              IpDietOrder[]            @relation("IpDietOrderOrderer")
+  otBookingsAsSurgeon       OtBooking[]              @relation("OtBookingSurgeon")
+  otBookingsAsAnaesthetist  OtBooking[]              @relation("OtBookingAnaesthetist")
+  ipKitchenAcks             IpKitchenAck[]           @relation("IpKitchenAcker")
+  ipMedOrdersPlaced         IpMedOrder[]             @relation("IpMedOrderOrderer")
+  ipMedOrdersVerified       IpMedOrder[]             @relation("IpMedOrderVerifier")
+  ipMedOrdersSecond         IpMedOrder[]             @relation("IpMedOrderSecondCheck")
+  ipMedOrdersRejected       IpMedOrder[]             @relation("IpMedOrderRejecter")
+  ipMedOrdersStopped        IpMedOrder[]             @relation("IpMedOrderStopper")
+  ipMedAdminsRecorded       IpMedAdministration[]    @relation("IpMedAdminRecorder")
+  ipMedAdminsErrored        IpMedAdministration[]    @relation("IpMedAdminError")
+
+  // Emergency (slice 14).
+  edAssignments         EdDoctorAssignment[]   @relation("EdAssignmentDoctor")
+  edAssignmentsPrevious EdDoctorAssignment[]   @relation("EdAssignmentPrevious")
+  edDispositions        EdDisposition[]        @relation("EdDispositionDoctor")
+  edLamaWitnessed       EdDisposition[]        @relation("EdLamaWitness")
+  hrRosterEntries       HrRosterEntry[] // slice 30: the shifts rostered for this person
+  hrAttendancePunches   HrAttendancePunch[] // slice 30: the person's attendance punches
+  hrLeave               HrLeave[] // slice 30: the person's leave
+  hrLeaveCovers         HrLeaveCover[] // slice 30: shifts the person covers for someone on leave
+  hrSwapsProposed       HrShiftSwap[]          @relation("HrSwapProposer")
+  hrSwapsOffered        HrShiftSwap[]          @relation("HrSwapPartner")
+  hrTrainingAttendance  HrTrainingAttendee[] // slice 31: sessions the person is booked on
+  hrTrainingCompletions HrTrainingCompletion[] // slice 31: courses the person has completed
+  hrRenewalAlerts       HrRenewalAlert[] // slice 31: renewal alerts of the person's registrations and certificates
+  hrExits               HrStaffExit[] // slice 31: exits of the person
+  edHandovers           EdHandover[]           @relation("EdHandoverNurse")
+
+  @@map("staff")
+}
+
+// The professions a registration is for (shared PROFESSIONS). A role that
+// needs one names it (role.required_profession): such a role is clinical.
+enum HrProfession {
+  MEDICAL
+  NURSING
+  PHARMACY
+
+  @@map("hr_profession")
+}
+
+// Why HR revoked a verified registration (shared REGISTRATION_REVOKE_REASONS).
+enum HrRegistrationRevokeReason {
+  ENTERED_IN_ERROR
+  SUSPENDED_BY_COUNCIL
+  REMOVED_FROM_REGISTER
+  OTHER // needs a note
+
+  @@map("hr_registration_revoke_reason")
+}
+
+// A professional registration of a staff member, as HR entered it from the
+// certificate. A second person verifies it through the approvals engine (kind
+// hr.professional_registration, subject_id = id); only then does it count.
+// Current: verified, not revoked, and validUntil today or later (or none).
+// Rules in SQL (migration professional_registration): the verifier is not the
+// person who entered it nor the registered person, and decided an APPROVED
+// request; what was entered never changes; verified and revoked are set once
+// (trigger professional_registration_guard, CHECKs professional_registration_*).
+model ProfessionalRegistration {
+  id             String                      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  staffId        String                      @map("staff_id") @db.Uuid
+  staff          Staff                       @relation(fields: [staffId], references: [id])
+  profession     HrProfession
+  council        String                      @db.VarChar(200) // as written on the certificate
+  registrationNo String                      @map("registration_no") @db.VarChar(40) // spaces removed, upper-case
+  registeredOn   DateTime?                   @map("registered_on") @db.Date
+  validUntil     DateTime?                   @map("valid_until") @db.Date // the last valid day; null: none recorded
+  registeredName String                      @map("registered_name") @db.VarChar(200) // the staff name it was entered (and verified) under; set by the database
+  verifiedAt     DateTime?                   @map("verified_at") @db.Timestamptz(6)
+  verifiedById   String?                     @map("verified_by_id") @db.Uuid
+  verifiedBy     User?                       @relation("RegistrationVerifiedBy", fields: [verifiedById], references: [id])
+  revokedAt      DateTime?                   @map("revoked_at") @db.Timestamptz(6)
+  revokedById    String?                     @map("revoked_by_id") @db.Uuid
+  revokedBy      User?                       @relation("RegistrationRevokedBy", fields: [revokedById], references: [id])
+  revokeReason   HrRegistrationRevokeReason? @map("revoke_reason")
+  revokeNote     String?                     @map("revoke_note") @db.VarChar(500)
+  createdAt      DateTime                    @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById    String                      @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt      DateTime                    @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById    String?                     @map("updated_by_id") @db.Uuid
+
+  @@index([staffId, profession])
+  @@index([profession, registrationNo])
+  @@map("professional_registration")
+}

@@ -1,0 +1,157 @@
+// Facilities (slice 32, Facilities 1 and 2; docs/decisions/0036-maintenance-biomedical.md): the priority limits and the asset register with its service contracts. The request, PM,
+// calibration and breakdown tables are in their own schema files. Hand-written SQL in migration 20261228100000_facilities_assets: the CHECKs (the category per kind mirrors
+// shared ASSET_CATEGORIES, the limits mirror DEFAULT_PRIORITY_LIMITS' range), the expression index on make and serial number, the guards (HIS41), audit and grants.
+
+enum FacPriority {
+  CRITICAL
+  HIGH
+  NORMAL
+  LOW
+
+  @@map("fac_priority")
+}
+
+enum FacAssetKind {
+  BIOMEDICAL
+  FACILITY
+
+  @@map("fac_asset_kind")
+}
+
+enum FacCriticality {
+  LIFE_SUPPORT
+  HIGH
+  NORMAL
+
+  @@map("fac_criticality")
+}
+
+enum FacAssetStatus {
+  IN_SERVICE
+  OUT_OF_SERVICE
+  RETIRED
+
+  @@map("fac_asset_status")
+}
+
+enum FacContractKind {
+  WARRANTY
+  AMC
+  CMC
+
+  @@map("fac_contract_kind")
+}
+
+// One row per priority: the limits in force now (E2b). A change inserts a history row first and then moves this row (the guard checks both).
+model FacPriorityLimit {
+  id                  String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  priority            FacPriority @unique
+  assignWithinMinutes Int         @map("assign_within_minutes")
+  doneWithinMinutes   Int         @map("done_within_minutes")
+  version             Int         @default(0)
+  createdAt           DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById         String      @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt           DateTime    @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById         String?     @map("updated_by_id") @db.Uuid
+
+  @@map("fac_priority_limit")
+}
+
+// Every value a priority's limits have had, with when it took effect (the limit in force at an instant is the latest row not after it). Insert only.
+model FacPriorityLimitHistory {
+  id                  String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  priority            FacPriority
+  assignWithinMinutes Int         @map("assign_within_minutes")
+  doneWithinMinutes   Int         @map("done_within_minutes")
+  effectiveFrom       DateTime    @default(now()) @map("effective_from") @db.Timestamptz(6)
+  reason              String?     @db.VarChar(500)
+  createdAt           DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById         String      @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt           DateTime    @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById         String?     @map("updated_by_id") @db.Uuid
+
+  @@index([priority, effectiveFrom])
+  @@map("fac_priority_limit_history")
+}
+
+model FacAsset {
+  id                     String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code                   String         @unique @db.VarChar(12)
+  kind                   FacAssetKind
+  name                   String         @db.VarChar(120)
+  category               String         @db.VarChar(30)
+  make                   String         @db.VarChar(80)
+  model                  String?        @db.VarChar(80)
+  serialNumber           String?        @map("serial_number") @db.VarChar(80)
+  unitId                 String         @map("unit_id") @db.Uuid
+  unit                   Unit           @relation(fields: [unitId], references: [id])
+  place                  String         @db.VarChar(120)
+  criticality            FacCriticality @default(NORMAL)
+  commissionedOn         DateTime       @map("commissioned_on") @db.Date
+  pmEveryMonths          Int?           @map("pm_every_months")
+  calibrationEveryMonths Int?           @map("calibration_every_months")
+  status                 FacAssetStatus @default(IN_SERVICE)
+  retiredOn              DateTime?      @map("retired_on") @db.Date
+  retiredReason          String?        @map("retired_reason") @db.VarChar(500)
+  version                Int            @default(0)
+  createdAt              DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById            String         @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt              DateTime       @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById            String?        @map("updated_by_id") @db.Uuid
+
+  contracts        FacAssetContract[]
+  moves            FacAssetMove[]
+  requests         FacRequest[]
+  pmRecords        FacPmRecord[]
+  calibrations     FacCalibration[]
+  breakdowns       FacBreakdown[]
+  licences         FacLicence[] // slice 33
+  duties           FacStatutoryDuty[] // slice 33
+  radiologyMachine RadMachine?
+
+  @@index([unitId])
+  @@index([kind, status])
+  @@map("fac_asset")
+}
+
+model FacAssetContract {
+  id             String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  assetId        String          @map("asset_id") @db.Uuid
+  asset          FacAsset        @relation(fields: [assetId], references: [id])
+  kind           FacContractKind
+  vendorId       String?         @map("vendor_id") @db.Uuid
+  vendor         Vendor?         @relation(fields: [vendorId], references: [id])
+  vendorName     String?         @map("vendor_name") @db.VarChar(120)
+  contractNumber String?         @map("contract_number") @db.VarChar(60)
+  startsOn       DateTime        @map("starts_on") @db.Date
+  endsOn         DateTime        @map("ends_on") @db.Date
+  notes          String?         @db.VarChar(500)
+  version        Int             @default(0)
+  createdAt      DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById    String          @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt      DateTime        @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById    String?         @map("updated_by_id") @db.Uuid
+
+  @@index([assetId])
+  @@index([endsOn])
+  @@map("fac_asset_contract")
+}
+
+// One row per move of an asset to another unit or place, with the reason (insert only; written with the asset change).
+model FacAssetMove {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  assetId     String   @map("asset_id") @db.Uuid
+  asset       FacAsset @relation(fields: [assetId], references: [id])
+  fromUnitId  String   @map("from_unit_id") @db.Uuid
+  toUnitId    String   @map("to_unit_id") @db.Uuid
+  fromPlace   String   @map("from_place") @db.VarChar(120)
+  toPlace     String   @map("to_place") @db.VarChar(120)
+  reason      String   @db.VarChar(500)
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?  @map("updated_by_id") @db.Uuid
+
+  @@index([assetId])
+  @@map("fac_asset_move")
+}

@@ -1,0 +1,98 @@
+/* The signed-in frame (AppLayout, MainNav, UserMenu) in Graphic Era's look,
+   as AttendX's PortalLayout: a white header with the logo, a rule and the
+   app's name; a navy sidebar whose links are grey, turn white on hover, and
+   show the place you are in as a gold pill with navy text; a pale canvas
+   behind the screens' white cards. The colours are theme.js's SHELL, as CSS
+   variables (cssVariablesResolver), and theme.test.js checks their contrast.
+
+   Mantine's own NavLink rules are one class (with :where() around the
+   state), so one class and an attribute here win without !important. */
+
+.header {
+  border-bottom: 1px solid var(--mantine-color-gray-3);
+  box-shadow: var(--mantine-shadow-sm);
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: var(--mantine-spacing-sm);
+  min-width: 0;
+}
+
+.logo {
+  display: none;
+  height: 36px;
+  width: auto;
+}
+
+.rule {
+  display: none;
+  width: 1px;
+  height: 30px;
+  background: var(--mantine-color-gray-4);
+}
+
+@media (min-width: 48em) {
+  .logo,
+  .rule {
+    display: block;
+  }
+}
+
+.navbar {
+  background: var(--his-sidebar);
+  border-inline-end: 1px solid var(--his-sidebar-edge);
+  color: var(--his-sidebar-text);
+}
+
+.scroll {
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: rgb(255 255 255 / 0.25) transparent;
+}
+
+.groupLabel {
+  color: var(--his-sidebar-label);
+  letter-spacing: 0.06em;
+}
+
+.link {
+  padding: 10px 14px;
+  border-radius: 12px;
+  color: var(--his-sidebar-text);
+  font-weight: 500;
+  transition:
+    background-color 150ms ease,
+    color 150ms ease;
+}
+
+.link:hover,
+.link:active {
+  background-color: var(--his-sidebar-hover);
+  color: var(--mantine-color-white);
+}
+
+.link[data-active],
+.link[data-active]:hover {
+  background-color: var(--his-active-bg);
+  color: var(--his-active-text);
+  font-weight: 700;
+  box-shadow: 0 4px 6px -1px rgb(0 0 0 / 0.15), 0 2px 4px -2px rgb(0 0 0 / 0.1);
+}
+
+.link:focus-visible {
+  outline: 2px solid var(--his-active-bg);
+  outline-offset: 2px;
+}
+
+.main {
+  background: var(--his-canvas);
+}
+
+/* The user menu's avatar: a gold circle with navy initials. */
+.avatar {
+  background: var(--his-active-bg);
+  color: var(--his-active-text);
+  font-weight: 800;
+}

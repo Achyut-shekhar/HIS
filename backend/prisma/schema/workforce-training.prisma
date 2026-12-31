@@ -1,0 +1,155 @@
+// Training (slice 31, Hospital HR 6; decision 0035): the courses, the mandatory list per designation, the sessions with their attendees, and the completions. Everything Prisma
+// cannot express (partial unique indexes beyond these, CHECKs, triggers, grants, audit) is hand-written SQL in migration 20261227100000_training. Nothing is deleted: a requirement is
+// removed with `active`, an attendee is taken off a session with `removed_at`, a completion is voided. A completion is made by the database from an attendance mark (SESSION) or
+// recorded for a certificate obtained outside (EXTERNAL); it is never edited. The pure rules (valid_until, the due status, the attendance window) are shared/src/training-rules.js.
+
+enum HrTrainingSessionStatus {
+  SCHEDULED
+  HELD
+  CANCELLED
+
+  @@map("hr_training_session_status")
+}
+
+enum HrTrainingAttendance {
+  NOT_MARKED
+  ATTENDED
+  ABSENT
+
+  @@map("hr_training_attendance")
+}
+
+enum HrTrainingResult {
+  PASSED
+  FAILED
+
+  @@map("hr_training_result")
+}
+
+enum HrCompletionSource {
+  SESSION
+  EXTERNAL
+
+  @@map("hr_completion_source")
+}
+
+model HrTrainingCourse {
+  id             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code           String   @unique @db.VarChar(20)
+  name           String   @db.VarChar(120)
+  validityMonths Int?     @map("validity_months")
+  active         Boolean  @default(true)
+  startingValue  Boolean  @default(false) @map("starting_value") // seeded; the hospital confirms or changes it (TE2)
+  version        Int      @default(0)
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById    String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt      DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById    String?  @map("updated_by_id") @db.Uuid
+
+  requirements HrTrainingRequirement[]
+  sessions     HrTrainingSession[]
+  completions  HrTrainingCompletion[]
+
+  @@map("hr_training_course")
+}
+
+model HrTrainingRequirement {
+  id            String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  courseId      String           @map("course_id") @db.Uuid
+  course        HrTrainingCourse @relation(fields: [courseId], references: [id])
+  designationId String?          @map("designation_id") @db.Uuid
+  designation   Designation?     @relation(fields: [designationId], references: [id])
+  active        Boolean          @default(true)
+  startingValue Boolean          @default(false) @map("starting_value")
+  createdAt     DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String           @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime         @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?          @map("updated_by_id") @db.Uuid
+
+  // One row per (course, designation); designation null (everyone) counts as one value.
+  @@unique([courseId, designationId], map: "hr_training_requirement_pair", where: raw("designation_id IS NOT NULL"))
+  @@unique([courseId], map: "hr_training_requirement_everyone", where: raw("designation_id IS NULL"))
+  @@index([designationId])
+  @@map("hr_training_requirement")
+}
+
+model HrTrainingSession {
+  id            String                  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  courseId      String                  @map("course_id") @db.Uuid
+  course        HrTrainingCourse        @relation(fields: [courseId], references: [id])
+  startsAt      DateTime                @map("starts_at") @db.Timestamptz(6)
+  endsAt        DateTime                @map("ends_at") @db.Timestamptz(6)
+  place         String                  @db.VarChar(120)
+  trainer       String                  @db.VarChar(120)
+  capacity      Int
+  status        HrTrainingSessionStatus @default(SCHEDULED)
+  cancelReason  String?                 @map("cancel_reason") @db.VarChar(300)
+  cancelledById String?                 @map("cancelled_by_id") @db.Uuid
+  cancelledAt   DateTime?               @map("cancelled_at") @db.Timestamptz(6)
+  version       Int                     @default(0)
+  createdAt     DateTime                @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String                  @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime                @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?                 @map("updated_by_id") @db.Uuid
+
+  attendees   HrTrainingAttendee[]
+  completions HrTrainingCompletion[]
+
+  @@index([startsAt])
+  @@index([courseId, startsAt])
+  @@map("hr_training_session")
+}
+
+model HrTrainingAttendee {
+  id          String               @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  sessionId   String               @map("session_id") @db.Uuid
+  session     HrTrainingSession    @relation(fields: [sessionId], references: [id])
+  staffId     String               @map("staff_id") @db.Uuid
+  staff       Staff                @relation(fields: [staffId], references: [id])
+  attendance  HrTrainingAttendance @default(NOT_MARKED)
+  result      HrTrainingResult?
+  markedById  String?              @map("marked_by_id") @db.Uuid
+  markedAt    DateTime?            @map("marked_at") @db.Timestamptz(6)
+  removedAt   DateTime?            @map("removed_at") @db.Timestamptz(6)
+  removedById String?              @map("removed_by_id") @db.Uuid
+  createdAt   DateTime             @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String               @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid // who booked
+  updatedAt   DateTime             @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?              @map("updated_by_id") @db.Uuid
+
+  completions HrTrainingCompletion[]
+
+  @@unique([sessionId, staffId], map: "hr_training_attendee_booked", where: raw("removed_at IS NULL"))
+  @@index([staffId])
+  @@map("hr_training_attendee")
+}
+
+model HrTrainingCompletion {
+  id            String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  staffId       String              @map("staff_id") @db.Uuid
+  staff         Staff               @relation(fields: [staffId], references: [id])
+  courseId      String              @map("course_id") @db.Uuid
+  course        HrTrainingCourse    @relation(fields: [courseId], references: [id])
+  completedOn   DateTime            @map("completed_on") @db.Date
+  validUntil    DateTime?           @map("valid_until") @db.Date
+  source        HrCompletionSource
+  sessionId     String?             @map("session_id") @db.Uuid
+  session       HrTrainingSession?  @relation(fields: [sessionId], references: [id])
+  attendeeId    String?             @map("attendee_id") @db.Uuid
+  attendee      HrTrainingAttendee? @relation(fields: [attendeeId], references: [id])
+  issuer        String?             @db.VarChar(120)
+  certificateNo String?             @map("certificate_no") @db.VarChar(60)
+  voidedAt      DateTime?           @map("voided_at") @db.Timestamptz(6)
+  voidedById    String?             @map("voided_by_id") @db.Uuid
+  voidReason    String?             @map("void_reason") @db.VarChar(300)
+  createdAt     DateTime            @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String              @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime            @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?             @map("updated_by_id") @db.Uuid
+
+  // A session completion is made once per attendee while it stands; an outside certificate once per course and day.
+  @@unique([attendeeId], map: "hr_training_completion_one_per_attendee", where: raw("attendee_id IS NOT NULL AND voided_at IS NULL"))
+  @@unique([staffId, courseId, completedOn], map: "hr_training_completion_external_once", where: raw("source = 'EXTERNAL'::hr_completion_source AND voided_at IS NULL"))
+  @@index([staffId, courseId, completedOn])
+  @@map("hr_training_completion")
+}

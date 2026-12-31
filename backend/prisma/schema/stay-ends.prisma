@@ -1,0 +1,263 @@
+// The other ways a stay ends (Phase 2 slice 25, docs/decisions/0029-stay-ends.md): LAMA, referral out, absconding and death.
+// One `ip_end_record` per admission (a partial unique index on the live ones) with one detail table per kind; `admission_end.end_record_id` points to it.
+// Rules in SQL (migration stay_end_records and stay_end_guards): guards in HIS33. Death's detail tables come with the death part of the slice.
+
+// The record of how a stay ends other than by a planned discharge. kind LAMA, DEATH, REFERRED or ABSCONDED; status RECORDED, ENDED, WITHDRAWN or VOIDED.
+model IpEndRecord {
+  id                    String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  admissionId           String    @map("admission_id") @db.Uuid
+  admission             Admission @relation(fields: [admissionId], references: [id])
+  patientId             String    @map("patient_id") @db.Uuid
+  patient               Patient   @relation(fields: [patientId], references: [id])
+  kind                  String    @db.VarChar(9)
+  status                String    @default("RECORDED") @db.VarChar(9)
+  version               Int       @default(0)
+  eventAt               DateTime  @map("event_at") @db.Timestamptz(6) // the clinical time (death, form signed, noticed); a referral's is the recording time
+  recordedByStaffId     String    @map("recorded_by_staff_id") @db.Uuid
+  recordedBy            Staff     @relation("EndRecordRecordedBy", fields: [recordedByStaffId], references: [id])
+  recordedAt            DateTime  @default(now()) @map("recorded_at") @db.Timestamptz(6)
+  endedAt               DateTime? @map("ended_at") @db.Timestamptz(6)
+  balancePaise          BigInt    @map("balance_paise") // the admission's balance when recorded (signed; negative is dues): the guard computes it
+  duesStatus            String    @map("dues_status") @db.VarChar(11) // SETTLED, OUTSTANDING or PANEL
+  withdrawnAt           DateTime? @map("withdrawn_at") @db.Timestamptz(6)
+  withdrawnByStaffId    String?   @map("withdrawn_by_staff_id") @db.Uuid
+  withdrawnBy           Staff?    @relation("EndRecordWithdrawnBy", fields: [withdrawnByStaffId], references: [id], onDelete: Restrict)
+  withdrawReason        String?   @map("withdraw_reason") @db.VarChar(300)
+  voidedAt              DateTime? @map("voided_at") @db.Timestamptz(6)
+  voidedByStaffId       String?   @map("voided_by_staff_id") @db.Uuid
+  voidedBy              Staff?    @relation("EndRecordVoidedBy", fields: [voidedByStaffId], references: [id], onDelete: Restrict)
+  voidReason            String?   @map("void_reason") @db.VarChar(500)
+  voidApprovalRequestId String?   @map("void_approval_request_id") @db.Uuid // the approved inpatient.death_void request (death only)
+  createdAt             DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById           String    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt             DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById           String?   @map("updated_by_id") @db.Uuid
+
+  lama          IpLamaDetail?
+  referral      IpReferralDetail?
+  abscond       IpAbscondDetail?
+  death         IpDeathDetail?
+  certificates  IpDeathCertificate[]
+  handover      IpBodyHandover?
+  registration  IpDeathRegistration?
+  voidProposals IpDeathVoidProposal[]
+  admissionEnd  AdmissionEnd?
+  review        CaseReview?
+
+  @@unique([admissionId], map: "ip_end_record_one_live", where: raw("(((status)::text = 'RECORDED'::text) OR ((status)::text = 'ENDED'::text))"))
+  @@index([admissionId])
+  @@index([patientId])
+  @@index([kind, recordedAt])
+  @@map("ip_end_record")
+}
+
+model IpLamaDetail {
+  endRecordId         String      @id @map("end_record_id") @db.Uuid
+  endRecord           IpEndRecord @relation(fields: [endRecordId], references: [id])
+  counsellingDone     Boolean     @map("counselling_done")
+  counselledByStaffId String      @map("counselled_by_staff_id") @db.Uuid
+  counselledBy        Staff       @relation("LamaCounselledBy", fields: [counselledByStaffId], references: [id])
+  risksExplained      String      @map("risks_explained") @db.VarChar(1000)
+  reasonCategory      String      @map("reason_category") @db.VarChar(20)
+  reasonText          String      @map("reason_text") @db.VarChar(500)
+  formSignedBy        String      @map("form_signed_by") @db.VarChar(8)
+  patientUnableToSign Boolean     @map("patient_unable_to_sign")
+  signerName          String?     @map("signer_name") @db.VarChar(100)
+  signerRelation      String?     @map("signer_relation") @db.VarChar(40)
+  patientAgeYears     Int         @map("patient_age_years") @db.SmallInt // computed by the guard from the date of birth at formSignedAt
+  witnessStaffId      String      @map("witness_staff_id") @db.Uuid
+  witness             Staff       @relation("LamaWitness", fields: [witnessStaffId], references: [id])
+  formSignedAt        DateTime    @map("form_signed_at") @db.Timestamptz(6)
+  paperFormNo         String?     @map("paper_form_no") @db.VarChar(40)
+  createdAt           DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById         String      @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt           DateTime    @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById         String?     @map("updated_by_id") @db.Uuid
+
+  @@map("ip_lama_detail")
+}
+
+model IpReferralDetail {
+  endRecordId           String      @id @map("end_record_id") @db.Uuid
+  endRecord             IpEndRecord @relation(fields: [endRecordId], references: [id])
+  reasonCategory        String      @map("reason_category") @db.VarChar(14)
+  reasonText            String      @map("reason_text") @db.VarChar(500)
+  receivingHospital     String      @map("receiving_hospital") @db.VarChar(200)
+  acceptedByName        String      @map("accepted_by_name") @db.VarChar(100)
+  acceptedByDepartment  String      @map("accepted_by_department") @db.VarChar(100)
+  acceptedByPhone       String?     @map("accepted_by_phone") @db.VarChar(20)
+  acceptanceConfirmed   Boolean     @map("acceptance_confirmed")
+  acceptanceConfirmedAt DateTime?   @map("acceptance_confirmed_at") @db.Timestamptz(6)
+  summarySentVia        String      @map("summary_sent_via") @db.VarChar(12)
+  transport             String      @db.VarChar(18)
+  escort                String      @db.VarChar(6)
+  condition             String      @db.VarChar(8)
+  createdAt             DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById           String      @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt             DateTime    @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById           String?     @map("updated_by_id") @db.Uuid
+
+  @@map("ip_referral_detail")
+}
+
+model IpAbscondDetail {
+  endRecordId             String      @id @map("end_record_id") @db.Uuid
+  endRecord               IpEndRecord @relation(fields: [endRecordId], references: [id])
+  noticedAt               DateTime    @map("noticed_at") @db.Timestamptz(6)
+  lastSeenAt              DateTime    @map("last_seen_at") @db.Timestamptz(6)
+  searchDone              String      @map("search_done") @db.VarChar(1000)
+  msInformedAt            DateTime    @map("ms_informed_at") @db.Timestamptz(6)
+  relativesInformed       Boolean     @map("relatives_informed")
+  relativeName            String?     @map("relative_name") @db.VarChar(100)
+  relativeRelation        String?     @map("relative_relation") @db.VarChar(40)
+  relativeInformedAt      DateTime?   @map("relative_informed_at") @db.Timestamptz(6)
+  securityInformed        Boolean     @map("security_informed")
+  policeInformed          Boolean     @map("police_informed")
+  policeStation           String?     @map("police_station") @db.VarChar(100)
+  policeReference         String?     @map("police_reference") @db.VarChar(60)
+  policeNotInformedReason String?     @map("police_not_informed_reason") @db.VarChar(300)
+  acknowledgedAt          DateTime?   @map("acknowledged_at") @db.Timestamptz(6)
+  acknowledgedByStaffId   String?     @map("acknowledged_by_staff_id") @db.Uuid
+  acknowledgedBy          Staff?      @relation("AbscondAcknowledgedBy", fields: [acknowledgedByStaffId], references: [id], onDelete: Restrict)
+  acknowledgeNote         String?     @map("acknowledge_note") @db.VarChar(300)
+  createdAt               DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById             String      @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt               DateTime    @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById             String?     @map("updated_by_id") @db.Uuid
+
+  @@map("ip_abscond_detail")
+}
+
+// ---- Death (slice 25, E6). The detail of a DEATH end record: the declared facts, the causes as on the medical certificate (SE6), the medico-legal flag
+// (never back to false), and the steps recorded once: relatives informed, the body leaving the ward. The time of death is the end record's `event_at`.
+model IpDeathDetail {
+  endRecordId            String      @id @map("end_record_id") @db.Uuid
+  endRecord              IpEndRecord @relation(fields: [endRecordId], references: [id])
+  resuscitationAttempted Boolean     @map("resuscitation_attempted")
+  resuscitationNote      String?     @map("resuscitation_note") @db.VarChar(300)
+  causeImmediate         String      @map("cause_immediate") @db.VarChar(300)
+  causeImmediateInterval String?     @map("cause_immediate_interval") @db.VarChar(60)
+  causeB                 String?     @map("cause_b") @db.VarChar(300)
+  causeBInterval         String?     @map("cause_b_interval") @db.VarChar(60)
+  causeC                 String?     @map("cause_c") @db.VarChar(300)
+  causeCInterval         String?     @map("cause_c_interval") @db.VarChar(60)
+  underlyingLine         String      @map("underlying_line") @db.VarChar(1) // A, B or C: the guard derives it (the last line filled)
+  underlyingText         String      @map("underlying_text") @db.VarChar(300)
+  otherConditions        String?     @map("other_conditions") @db.VarChar(500)
+  mannerOfDeath          String      @map("manner_of_death") @db.VarChar(21)
+  medicoLegal            Boolean     @map("medico_legal")
+  medicoLegalAuto        Boolean     @map("medico_legal_auto") // the guard sets it from the admission's emergency case (ed_case.is_mlc)
+  medicoLegalNote        String?     @map("medico_legal_note") @db.VarChar(300)
+  relativesRecordedAt    DateTime?   @map("relatives_recorded_at") @db.Timestamptz(6)
+  relativesInformedById  String?     @map("relatives_informed_by_staff_id") @db.Uuid
+  relativesInformedBy    Staff?      @relation("DeathRelativesInformedBy", fields: [relativesInformedById], references: [id], onDelete: Restrict)
+  relativesNoneKnown     Boolean?    @map("relatives_none_known")
+  relativesName          String?     @map("relatives_name") @db.VarChar(100)
+  relativesRelation      String?     @map("relatives_relation") @db.VarChar(40)
+  relativesPhone         String?     @map("relatives_phone") @db.VarChar(20)
+  relativesInformedAt    DateTime?   @map("relatives_informed_at") @db.Timestamptz(6)
+  relativesNote          String?     @map("relatives_note") @db.VarChar(300)
+  bodyLeftAt             DateTime?   @map("body_left_at") @db.Timestamptz(6) // the clinical time the body left the ward
+  bodyDestination        String?     @map("body_destination") @db.VarChar(11) // MORTUARY or HANDED_OVER
+  bodyLeftById           String?     @map("body_left_by_staff_id") @db.Uuid
+  bodyLeftBy             Staff?      @relation("DeathBodyLeftBy", fields: [bodyLeftById], references: [id], onDelete: Restrict)
+  createdAt              DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById            String      @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt              DateTime    @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById            String?     @map("updated_by_id") @db.Uuid
+
+  @@map("ip_death_detail")
+}
+
+// The medical certificate of cause of death: a version per signature (1 from the recorded cause, then amendments with a reason). Insert-only.
+model IpDeathCertificate {
+  id                     String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  endRecordId            String      @map("end_record_id") @db.Uuid
+  endRecord              IpEndRecord @relation(fields: [endRecordId], references: [id])
+  versionNo              Int         @map("version_no")
+  causeImmediate         String      @map("cause_immediate") @db.VarChar(300)
+  causeImmediateInterval String?     @map("cause_immediate_interval") @db.VarChar(60)
+  causeB                 String?     @map("cause_b") @db.VarChar(300)
+  causeBInterval         String?     @map("cause_b_interval") @db.VarChar(60)
+  causeC                 String?     @map("cause_c") @db.VarChar(300)
+  causeCInterval         String?     @map("cause_c_interval") @db.VarChar(60)
+  underlyingLine         String      @map("underlying_line") @db.VarChar(1)
+  underlyingText         String      @map("underlying_text") @db.VarChar(300)
+  otherConditions        String?     @map("other_conditions") @db.VarChar(500)
+  mannerOfDeath          String      @map("manner_of_death") @db.VarChar(21)
+  amendmentReason        String?     @map("amendment_reason") @db.VarChar(300)
+  signedByStaffId        String      @map("signed_by_staff_id") @db.Uuid
+  signedBy               Staff       @relation("DeathCertificateSignedBy", fields: [signedByStaffId], references: [id])
+  signedAt               DateTime    @default(now()) @map("signed_at") @db.Timestamptz(6)
+  createdAt              DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById            String      @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt              DateTime    @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById            String?     @map("updated_by_id") @db.Uuid
+
+  @@unique([endRecordId, versionNo])
+  @@map("ip_death_certificate")
+}
+
+// The body handed over, once per death: to relatives (name, relation, ID proof type and last 4, phone) or to the police (officer, rank, badge, station, reference).
+model IpBodyHandover {
+  endRecordId      String      @id @map("end_record_id") @db.Uuid
+  endRecord        IpEndRecord @relation(fields: [endRecordId], references: [id])
+  handedTo         String      @map("handed_to") @db.VarChar(9) // RELATIVES or POLICE
+  handedAt         DateTime    @map("handed_at") @db.Timestamptz(6)
+  handedByStaffId  String      @map("handed_by_staff_id") @db.Uuid
+  handedBy         Staff       @relation("BodyHandedBy", fields: [handedByStaffId], references: [id])
+  witnessStaffId   String      @map("witness_staff_id") @db.Uuid
+  witness          Staff       @relation("BodyHandoverWitness", fields: [witnessStaffId], references: [id])
+  relativeName     String?     @map("relative_name") @db.VarChar(100)
+  relativeRelation String?     @map("relative_relation") @db.VarChar(40)
+  idProofType      String?     @map("id_proof_type") @db.VarChar(16)
+  idProofLast4     String?     @map("id_proof_last4") @db.VarChar(4)
+  relativePhone    String?     @map("relative_phone") @db.VarChar(20)
+  officerName      String?     @map("officer_name") @db.VarChar(100)
+  officerRank      String?     @map("officer_rank") @db.VarChar(40)
+  badgeNo          String?     @map("badge_no") @db.VarChar(40)
+  policeStation    String?     @map("police_station") @db.VarChar(100)
+  policeReference  String?     @map("police_reference") @db.VarChar(60)
+  createdAt        DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById      String      @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt        DateTime    @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById      String?     @map("updated_by_id") @db.Uuid
+
+  @@map("ip_body_handover")
+}
+
+// The report to the registrar of births and deaths, once per death (due 21 days after the death, SE10).
+model IpDeathRegistration {
+  endRecordId           String      @id @map("end_record_id") @db.Uuid
+  endRecord             IpEndRecord @relation(fields: [endRecordId], references: [id])
+  reportedOn            DateTime    @map("reported_on") @db.Date
+  registrationReference String      @map("registration_reference") @db.VarChar(60)
+  certificateCopySent   Boolean     @map("certificate_copy_sent")
+  recordedByStaffId     String      @map("recorded_by_staff_id") @db.Uuid
+  recordedBy            Staff       @relation("DeathRegistrationRecordedBy", fields: [recordedByStaffId], references: [id])
+  recordedAt            DateTime    @default(now()) @map("recorded_at") @db.Timestamptz(6)
+  createdAt             DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById           String      @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt             DateTime    @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById           String?     @map("updated_by_id") @db.Uuid
+
+  @@map("ip_death_registration")
+}
+
+// A proposal that a death was recorded in error (approval kind inpatient.death_void; the approval's subject is this row). The reason lives here; the approval
+// engine decides it. More than one proposal can exist for a record (a rejected one does not close the door); at most one is pending (the service checks under the lock).
+model IpDeathVoidProposal {
+  id                String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  endRecordId       String      @map("end_record_id") @db.Uuid
+  endRecord         IpEndRecord @relation(fields: [endRecordId], references: [id])
+  reason            String      @db.VarChar(500)
+  proposedByStaffId String      @map("proposed_by_staff_id") @db.Uuid
+  proposedBy        Staff       @relation("DeathVoidProposedBy", fields: [proposedByStaffId], references: [id])
+  createdAt         DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById       String      @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt         DateTime    @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById       String?     @map("updated_by_id") @db.Uuid
+
+  @@index([endRecordId])
+  @@map("ip_death_void_proposal")
+}

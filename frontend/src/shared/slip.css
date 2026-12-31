@@ -1,0 +1,115 @@
+/* Printed slips (the OPD token and the fee receipt): plain HTML and CSS, so
+   they print the same on a laser printer or a narrow receipt printer.
+
+   While a slip prints, usePrint() puts it in a .his-print-root directly under
+   <body>; in print, everything else under <body> is left out (display: none,
+   so a long screen never adds blank pages). Only while that root is there:
+   other printouts (recovery codes, print.css) are untouched. On screen the
+   root is never shown: the screen shows its own copy of the slip as a
+   preview. */
+.his-print-root {
+  display: none;
+}
+
+@media print {
+  @page {
+    margin: 8mm;
+  }
+
+  body:has(> .his-print-root) > *:not(.his-print-root) {
+    display: none !important;
+  }
+
+  .his-print-root {
+    display: block;
+  }
+}
+
+.his-slip {
+  font-family: "Inter Variable", Arial, sans-serif;
+  color: #000;
+  background: #fff;
+  max-width: 80mm;
+  padding: 4mm;
+  border: 1px dashed #999;
+  line-height: 1.35;
+}
+
+@media print {
+  .his-slip {
+    border: none;
+    padding: 0;
+  }
+}
+
+.his-slip h1,
+.his-slip h2,
+.his-slip p,
+.his-slip dl,
+.his-slip dd {
+  margin: 0;
+}
+
+.his-slip-org {
+  font-size: 14pt;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  text-align: center;
+}
+
+.his-slip-title {
+  font-size: 11pt;
+  font-weight: 700;
+  text-align: center;
+  text-transform: uppercase;
+  border-bottom: 1px solid #000;
+  padding-bottom: 2mm;
+  margin-bottom: 2mm;
+}
+
+.his-slip-token {
+  font-size: 40pt;
+  font-weight: 800;
+  text-align: center;
+  line-height: 1.1;
+  margin: 2mm 0;
+}
+
+.his-slip-rows {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  column-gap: 3mm;
+  row-gap: 1mm;
+  font-size: 10pt;
+}
+
+.his-slip-rows dt {
+  font-weight: 600;
+}
+
+.his-slip-amount {
+  font-size: 16pt;
+  font-weight: 800;
+  text-align: center;
+  margin: 2mm 0 1mm;
+  font-variant-numeric: tabular-nums;
+}
+
+.his-slip-words {
+  font-size: 9pt;
+  text-align: center;
+  font-style: italic;
+  margin-bottom: 2mm;
+}
+
+.his-slip-foot {
+  font-size: 8pt;
+  text-align: center;
+  border-top: 1px solid #000;
+  padding-top: 2mm;
+  margin-top: 2mm;
+}
+
+.his-mono {
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+}

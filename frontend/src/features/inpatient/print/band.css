@@ -1,0 +1,25 @@
+/* The wristband label (Admission 5): a compact strip, printed from the screen's own copy by usePrint(). */
+.his-slip.his-band {
+  max-width: 120mm;
+  padding: 3mm;
+}
+
+.his-band-name {
+  font-size: 13pt;
+  font-weight: 800;
+}
+
+.his-band-line {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2mm 5mm;
+  font-size: 10pt;
+}
+
+.his-band-allergy {
+  display: inline-block;
+  padding: 0 2mm;
+  border: 1.5px solid #000;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+}

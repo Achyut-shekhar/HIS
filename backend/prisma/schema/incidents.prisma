@@ -1,0 +1,103 @@
+// Incident reporting (Phase 2 slice 34, Quality and governance): an incident a member of staff reports, the quality team grades, an investigator works, with actions and an insert-only timeline.
+// The reporter is confidential (QG5). Rules in SQL (migration incidents): the state machine, the separation rules and the insert-only timeline are guards raising HIS42.
+// A string column with a CHECK stands where other slices use an enum.
+
+model QaIncident {
+  id                  String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  number              String     @unique @db.VarChar(24) // IR-<FY>-<6+ digits>, series quality.incident
+  reportedByStaffId   String     @map("reported_by_staff_id") @db.Uuid
+  reportedBy          Staff      @relation("QaIncidentReportedBy", fields: [reportedByStaffId], references: [id])
+  reportedAt          DateTime   @map("reported_at") @db.Timestamptz(6) // the app clock's instant of the report (the 90-day rule is judged against it)
+  occurredAt          DateTime   @map("occurred_at") @db.Timestamptz(6)
+  unitId              String     @map("unit_id") @db.Uuid
+  unit                Unit       @relation(fields: [unitId], references: [id])
+  category            String     @db.VarChar(24)
+  description         String     @db.VarChar(4000)
+  immediateAction     String?    @map("immediate_action") @db.VarChar(2000)
+  reporterHarm        String     @map("reporter_harm") @db.VarChar(10)
+  patientId           String?    @map("patient_id") @db.Uuid // found from the UHID the reporter typed; never reported back to the reporter
+  patient             Patient?   @relation(fields: [patientId], references: [id])
+  patientUhidEntered  String?    @map("patient_uhid_entered") @db.VarChar(20)
+  status              String     @default("REPORTED") @db.VarChar(18)
+  gradedHarm          String?    @map("graded_harm") @db.VarChar(10)
+  gradedCategory      String?    @map("graded_category") @db.VarChar(24)
+  gradedByStaffId     String?    @map("graded_by_staff_id") @db.Uuid
+  gradedBy            Staff?     @relation("QaIncidentGradedBy", fields: [gradedByStaffId], references: [id])
+  gradedAt            DateTime?  @map("graded_at") @db.Timestamptz(6)
+  serious             Boolean    @default(false) // set by the guard: reported or graded harm SEVERE or DEATH; a grading down does not undo it
+  investigatorStaffId String?    @map("investigator_staff_id") @db.Uuid
+  investigator        Staff?     @relation("QaIncidentInvestigator", fields: [investigatorStaffId], references: [id])
+  investigationDueOn  DateTime?  @map("investigation_due_on") @db.Date
+  findings            String?    @db.VarChar(4000)
+  contributingFactors String[]   @default([]) @map("contributing_factors")
+  findingsByStaffId   String?    @map("findings_by_staff_id") @db.Uuid
+  findingsBy          Staff?     @relation("QaIncidentFindingsBy", fields: [findingsByStaffId], references: [id])
+  findingsAt          DateTime?  @map("findings_at") @db.Timestamptz(6)
+  closureNote         String?    @map("closure_note") @db.VarChar(2000) // what the reporter reads
+  closedByStaffId     String?    @map("closed_by_staff_id") @db.Uuid
+  closedBy            Staff?     @relation("QaIncidentClosedBy", fields: [closedByStaffId], references: [id])
+  closedAt            DateTime?  @map("closed_at") @db.Timestamptz(6)
+  declinedReason      String?    @map("declined_reason") @db.VarChar(500)
+  duplicateOfId       String?    @map("duplicate_of_id") @db.Uuid
+  duplicateOf         QaIncident? @relation("QaIncidentDuplicate", fields: [duplicateOfId], references: [id])
+  duplicates          QaIncident[] @relation("QaIncidentDuplicate")
+  version             Int        @default(0)
+  createdAt           DateTime   @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById         String     @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt           DateTime   @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById         String?    @map("updated_by_id") @db.Uuid
+
+  actions QaIncidentAction[]
+  events  QaIncidentEvent[]
+
+  @@index([reportedByStaffId, reportedAt])
+  @@index([status, investigationDueOn])
+  @@index([investigatorStaffId])
+  @@index([reportedAt])
+  @@index([patientId])
+  @@map("qa_incident")
+}
+
+model QaIncidentAction {
+  id                 String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  incidentId         String     @map("incident_id") @db.Uuid
+  incident           QaIncident @relation(fields: [incidentId], references: [id])
+  description        String     @db.VarChar(1000)
+  ownerStaffId       String     @map("owner_staff_id") @db.Uuid
+  owner              Staff      @relation("QaIncidentActionOwner", fields: [ownerStaffId], references: [id])
+  dueOn              DateTime   @map("due_on") @db.Date
+  status             String     @default("OPEN") @db.VarChar(8)
+  doneNote           String?    @map("done_note") @db.VarChar(500)
+  doneAt             DateTime?  @map("done_at") @db.Timestamptz(6)
+  droppedReason      String?    @map("dropped_reason") @db.VarChar(500)
+  droppedByStaffId   String?    @map("dropped_by_staff_id") @db.Uuid
+  droppedBy          Staff?     @relation("QaIncidentActionDroppedBy", fields: [droppedByStaffId], references: [id])
+  version            Int        @default(0)
+  createdAt          DateTime   @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById        String     @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt          DateTime   @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById        String?    @map("updated_by_id") @db.Uuid
+
+  @@index([incidentId])
+  @@index([ownerStaffId, status])
+  @@index([status, dueOn])
+  @@map("qa_incident_action")
+}
+
+model QaIncidentEvent {
+  id          String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  incidentId  String     @map("incident_id") @db.Uuid
+  incident    QaIncident @relation(fields: [incidentId], references: [id])
+  kind        String     @db.VarChar(22)
+  at          DateTime   @default(now()) @db.Timestamptz(6)
+  byStaffId   String     @map("by_staff_id") @db.Uuid
+  by          Staff      @relation("QaIncidentEventBy", fields: [byStaffId], references: [id])
+  note        String?    @db.VarChar(1000)
+  createdAt   DateTime   @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String     @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime   @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?    @map("updated_by_id") @db.Uuid
+
+  @@index([incidentId, at])
+  @@map("qa_incident_event")
+}

@@ -1,0 +1,30 @@
+/* The acknowledgement-times report (slice 34): a full-width printout from the screen's own copy by usePrint(). */
+.his-slip.his-alerts {
+  max-width: none;
+  padding: 3mm;
+  border: none;
+}
+
+.his-alerts h1 {
+  font-size: 15pt;
+  margin: 0 0 1mm;
+}
+
+.his-alerts-meta {
+  font-size: 10pt;
+  margin: 0 0 2mm;
+}
+
+.his-alerts table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 10pt;
+  margin-bottom: 4mm;
+}
+
+.his-alerts th,
+.his-alerts td {
+  border: 1px solid #000;
+  padding: 1mm 2mm;
+  text-align: left;
+}

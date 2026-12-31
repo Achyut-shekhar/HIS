@@ -1,0 +1,19 @@
+/* Task tiles on the home page: a whole tile is one link. */
+.his-task-tile {
+  color: inherit;
+  text-decoration: none;
+  height: 100%;
+  transition:
+    border-color 120ms ease,
+    box-shadow 120ms ease;
+}
+
+.his-task-tile:hover {
+  border-color: var(--mantine-color-navy-3);
+  box-shadow: var(--mantine-shadow-sm);
+}
+
+.his-task-tile:focus-visible {
+  outline: 2px solid var(--mantine-color-navy-6);
+  outline-offset: 2px;
+}

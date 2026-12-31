@@ -1,0 +1,749 @@
+// OPD: the encounter spine (Phase 1 slice 3, docs/decisions/0006-opd-visit-fee-token-queue.md).
+// One encounter per visit; type OPD only for now (EMERGENCY and IPD come in
+// Phase 2). The visit's fee is billing's (charge, charge_exception, receipt):
+// front office never sends or sees a price. Rules in SQL (migration
+// opd_visit, opd_review_fixes): the status moves only REGISTERED -> WAITING ->
+// IN_CONSULTATION -> COMPLETED, or REGISTERED or WAITING -> CANCELLED while no
+// receipt exists, with the times stamped by the database; a token only once
+// every cash fee is paid, and only the value its doctor's counter for the day
+// handed out; calling in and finishing only by the visit's own doctor, on the
+// visit's own day (trigger encounter_guard, HIS11); every visit charged or
+// excepted in the transaction that creates it (encounter_charged).
+
+enum OpdEncounterType {
+  OPD
+  EMERGENCY // slice 14: an emergency case (ed_case); no token, doctor null until taken
+  IPD // slice 16: the encounter of a portal admission; no token, WAITING until the ward receives the patient
+
+  @@map("opd_encounter_type")
+}
+
+enum OpdVisitStatus {
+  REGISTERED // a cash fee is due
+  WAITING // token issued
+  IN_CONSULTATION // the doctor called the patient in
+  COMPLETED
+  CANCELLED // from REGISTERED or WAITING, with a reason, while no receipt exists (keeps its token)
+  NOT_SEEN // from REGISTERED or WAITING on an earlier day, closed by front office with a reason (slice 9)
+
+  @@map("opd_visit_status")
+}
+
+enum OpdVisitType {
+  NEW
+  FOLLOW_UP
+
+  @@map("opd_visit_type")
+}
+
+enum OpdPayerKind {
+  CASH
+  PANEL // a non-CASH price list, with a typed reference
+
+  @@map("opd_payer_kind")
+}
+
+model Encounter {
+  id                    String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  visitNo               String           @unique @map("visit_no") @db.Char(10) // 9 CSPRNG digits + Verhoeff
+  type                  OpdEncounterType @default(OPD)
+  status                OpdVisitStatus
+  version               Int              @default(0)
+  patientId             String           @map("patient_id") @db.Uuid
+  patient               Patient          @relation(fields: [patientId], references: [id])
+  departmentId          String           @map("department_id") @db.Uuid
+  department            Department       @relation(fields: [departmentId], references: [id])
+  doctorStaffId         String?          @map("doctor_staff_id") @db.Uuid // null only for an EMERGENCY case not yet taken
+  doctor                Staff?           @relation(fields: [doctorStaffId], references: [id], onDelete: Restrict)
+  consultationServiceId String           @map("consultation_service_id") @db.Uuid
+  consultationService   BillableService  @relation(fields: [consultationServiceId], references: [id])
+  visitType             OpdVisitType     @map("visit_type")
+  payerKind             OpdPayerKind     @map("payer_kind")
+  priceListId           String           @map("price_list_id") @db.Uuid // the CASH list or the panel
+  priceList             PriceList        @relation(fields: [priceListId], references: [id])
+  panelReference        String?          @map("panel_reference") @db.VarChar(40) // PANEL only
+  serviceDate           DateTime         @map("service_date") @db.Date // the hospital date at creation
+  tokenNo               Int?             @map("token_no") // from 1 per doctor per service date, gap-free
+  referralId            String?          @map("referral_id") @db.Uuid // set when the visit is made from an open referral (slice 7)
+  referral              OpdReferral?     @relation("EncounterReferral", fields: [referralId], references: [id])
+  tokenIssuedAt         DateTime?        @map("token_issued_at") @db.Timestamptz(6)
+  calledAt              DateTime?        @map("called_at") @db.Timestamptz(6)
+  completedAt           DateTime?        @map("completed_at") @db.Timestamptz(6)
+  cancelledAt           DateTime?        @map("cancelled_at") @db.Timestamptz(6)
+  cancelReason          String?          @map("cancel_reason") @db.VarChar(200)
+  notSeenAt             DateTime?        @map("not_seen_at") @db.Timestamptz(6) // closed as not seen (slice 9): all three set exactly then
+  notSeenReason         String?          @map("not_seen_reason") @db.VarChar(200)
+  notSeenById           String?          @map("not_seen_by_id") @db.Uuid
+  notSeenBy             User?            @relation("EncounterNotSeenBy", fields: [notSeenById], references: [id])
+  createdAt             DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById           String           @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt             DateTime         @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById           String?          @map("updated_by_id") @db.Uuid
+
+  charges              Charge[]
+  chargeExceptions     ChargeException[]
+  feedbackLinks        QaFeedbackLink[] // slice 35
+  feedbackResponses    QaFeedbackResponse[] // slice 35
+  qaComplaints         QaComplaint[] // slice 35
+  clinicalOrders       ClinicalOrder[]
+  orderItems           ClinicalOrderItem[]
+  prescriptions        Prescription[]
+  prescriptionLines    PrescriptionLine[]
+  dispenses            Dispense[]
+  labSamples           LabSample[]
+  labResults           LabResult[]
+  radBookings          RadBooking[]
+  receipts             Receipt[]
+  vitals               Vitals[]
+  allergyReviews       AllergyReview[]
+  ipRoundNotes         IpRoundNote[]
+  ipObservations       IpObservation[]
+  ipFluidEntries       IpFluidEntry[]
+  ipRiskAssessments    IpRiskAssessment[]
+  ipMedOrders          IpMedOrder[]
+  ipMedAdministrations IpMedAdministration[]
+  ipDispenses          IpDispense[]
+  ipMedReturns         IpMedReturn[]
+  chargeCredits        ChargeCredit[]
+  consultationNote     ConsultationNote?
+  outcome              VisitOutcome?
+  referralsMade        OpdReferral[]             @relation("ReferralFrom")
+  referralsVisited     OpdReferral[]             @relation("ReferralVisited")
+  admissionRequests    AdmissionRequest[]
+  edCase               EdCase?
+  admission            Admission? // slice 16: the IPD encounter of a portal admission
+  appointment          OpdAppointment?           @relation("AppointmentVisit")
+  appointmentsAsked    OpdAppointment[]          @relation("AppointmentSourceVisit")
+  ipBills              IpBill[]
+  ipConcessions        IpConcession[]
+  nonFormularyUses     PharmacyNonFormularyUse[] // slice 29
+
+  @@unique([doctorStaffId, serviceDate, tokenNo], map: "encounter_token_unique")
+  @@unique([patientId, doctorStaffId, serviceDate], map: "encounter_one_per_doctor_day", where: raw("status <> 'CANCELLED' AND type = 'OPD'"))
+  @@index([serviceDate, status])
+  @@index([patientId, serviceDate])
+  @@index([departmentId])
+  @@index([referralId])
+  @@map("encounter")
+}
+
+// ---- Vitals, allergy review, ICD-10 diagnoses and consultation notes (Phase 1 slice 4)
+
+enum OpdVitalRangeSetStatus {
+  PROVISIONAL
+  APPROVED
+
+  @@map("opd_vital_range_set_status")
+}
+
+enum OpdVitalMeasure {
+  BMI
+  SYSTOLIC
+  DIASTOLIC
+  PULSE
+  TEMPERATURE
+  SPO2
+
+  @@map("opd_vital_measure")
+}
+
+enum OpdVitalStatus {
+  ACTIVE
+  ENTERED_IN_ERROR
+
+  @@map("opd_vital_status")
+}
+
+enum OpdNoteStatus {
+  DRAFT
+  SIGNED
+
+  @@map("opd_note_status")
+}
+
+model VitalRangeSet {
+  id            String                 @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  version       Int                    @unique
+  status        OpdVitalRangeSetStatus @default(PROVISIONAL)
+  effectiveFrom DateTime               @map("effective_from") @db.Date
+  note          String?                @db.VarChar(500)
+  createdAt     DateTime               @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String                 @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime               @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?                @map("updated_by_id") @db.Uuid
+
+  ranges VitalRange[]
+  vitals Vitals[]
+
+  @@map("vital_range_set")
+}
+
+model VitalRange {
+  id          String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  rangeSetId  String          @map("range_set_id") @db.Uuid
+  rangeSet    VitalRangeSet   @relation(fields: [rangeSetId], references: [id])
+  measure     OpdVitalMeasure
+  ageMinYears Int             @map("age_min_years")
+  ageMaxYears Int?            @map("age_max_years")
+  lowScaled   Int             @map("low_scaled")
+  highScaled  Int             @map("high_scaled")
+  createdAt   DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String          @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime        @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?         @map("updated_by_id") @db.Uuid
+
+  @@unique([rangeSetId, measure, ageMinYears])
+  @@map("vital_range")
+}
+
+model Vitals {
+  id                 String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  encounterId        String         @map("encounter_id") @db.Uuid
+  encounter          Encounter      @relation(fields: [encounterId], references: [id])
+  recordedAt         DateTime       @default(now()) @map("recorded_at") @db.Timestamptz(6)
+  heightMm           Int?           @map("height_mm")
+  weightG            Int?           @map("weight_g")
+  bmiTenths          Int?           @map("bmi_tenths")
+  systolic           Int?
+  diastolic          Int?
+  pulse              Int?
+  temperatureCTenths Int?           @map("temperature_c_tenths")
+  spo2               Int?
+  ageYears           Int?           @map("age_years")
+  vitalRangeSetId    String?        @map("vital_range_set_id") @db.Uuid
+  rangeSet           VitalRangeSet? @relation(fields: [vitalRangeSetId], references: [id])
+  flags              Json           @db.JsonB
+  status             OpdVitalStatus @default(ACTIVE)
+  errorReason        String?        @map("error_reason") @db.VarChar(200)
+  version            Int            @default(0)
+  createdAt          DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById        String         @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt          DateTime       @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById        String?        @map("updated_by_id") @db.Uuid
+
+  @@index([encounterId, recordedAt(sort: Desc)])
+  @@map("vitals")
+}
+
+model AllergyReview {
+  id          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  encounterId String    @map("encounter_id") @db.Uuid
+  encounter   Encounter @relation(fields: [encounterId], references: [id])
+  reviewedAt  DateTime  @default(now()) @map("reviewed_at") @db.Timestamptz(6)
+  listDigest  String    @map("list_digest") @db.Char(64)
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?   @map("updated_by_id") @db.Uuid
+
+  noteVersions ConsultationNoteVersion[]
+
+  @@index([encounterId, reviewedAt(sort: Desc)])
+  @@map("allergy_review")
+}
+
+model Icd10Code {
+  code        String   @id @db.VarChar(16)
+  title       String   @db.VarChar(300)
+  active      Boolean  @default(true)
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String   @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt   DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById String?  @map("updated_by_id") @db.Uuid
+
+  diagnoses         ConsultationDiagnosis[]
+  admissionRequests AdmissionRequest[]
+  mrdDiagnoses      MrdChartDiagnosis[] // slice 26
+
+  @@map("icd10_code")
+}
+
+model ConsultationNote {
+  id               String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  encounterId      String        @unique @map("encounter_id") @db.Uuid
+  encounter        Encounter     @relation(fields: [encounterId], references: [id])
+  doctorStaffId    String        @map("doctor_staff_id") @db.Uuid
+  doctor           Staff         @relation(fields: [doctorStaffId], references: [id])
+  status           OpdNoteStatus @default(DRAFT)
+  draftComplaints  String?       @map("draft_complaints") @db.VarChar(2000)
+  draftHistory     String?       @map("draft_history") @db.VarChar(4000)
+  draftExamination String?       @map("draft_examination") @db.VarChar(4000)
+  draftAdvice      String?       @map("draft_advice") @db.VarChar(2000)
+  draftDiagnoses   Json          @default("[]") @map("draft_diagnoses") @db.JsonB
+  currentVersion   Int           @default(0) @map("current_version")
+  version          Int           @default(0)
+  createdAt        DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById      String        @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt        DateTime      @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById      String?       @map("updated_by_id") @db.Uuid
+
+  versions ConsultationNoteVersion[]
+
+  @@map("consultation_note")
+}
+
+model ConsultationNoteVersion {
+  id              String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  noteId          String           @map("note_id") @db.Uuid
+  note            ConsultationNote @relation(fields: [noteId], references: [id])
+  versionNo       Int              @map("version_no")
+  complaints      String?          @db.VarChar(2000)
+  history         String?          @db.VarChar(4000)
+  examination     String?          @db.VarChar(4000)
+  advice          String?          @db.VarChar(2000)
+  signedAt        DateTime         @default(now()) @map("signed_at") @db.Timestamptz(6)
+  signedById      String           @default(dbgenerated("his_current_user_id()")) @map("signed_by_id") @db.Uuid
+  amendmentReason String?          @map("amendment_reason") @db.VarChar(500)
+  allergyReviewId String           @map("allergy_review_id") @db.Uuid
+  allergyReview   AllergyReview    @relation(fields: [allergyReviewId], references: [id])
+  createdAt       DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById     String           @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt       DateTime         @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById     String?          @map("updated_by_id") @db.Uuid
+
+  diagnoses ConsultationDiagnosis[]
+
+  @@unique([noteId, versionNo])
+  @@index([allergyReviewId])
+  @@map("consultation_note_version")
+}
+
+model ConsultationDiagnosis {
+  id            String                  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  noteVersionId String                  @map("note_version_id") @db.Uuid
+  noteVersion   ConsultationNoteVersion @relation(fields: [noteVersionId], references: [id])
+  icd10Code     String                  @map("icd10_code") @db.VarChar(16)
+  diagnosis     Icd10Code               @relation(fields: [icd10Code], references: [code])
+  qualifier     String?                 @db.VarChar(200)
+  isPrincipal   Boolean                 @map("is_principal")
+  lineNo        Int                     @map("line_no")
+  createdAt     DateTime                @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String                  @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime                @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?                 @map("updated_by_id") @db.Uuid
+
+  @@unique([noteVersionId, icd10Code])
+  @@unique([noteVersionId, lineNo])
+  @@map("consultation_diagnosis")
+}
+
+// ---- Orders (Phase 1 slice 5, docs/decisions/0008-opd-orders-and-bill.md)
+// A clinical_order is one Place orders by the visit's doctor; a
+// clinical_order_item one test or procedure in it. Each item's charge is
+// billing's (charge.source_type OPD_ORDER_ITEM, source_id = the item), written
+// in the same transaction; cancelling an unpaid item writes a REVERSAL charge.
+// Rules in SQL (migration opd_orders): orders and items are written only by the
+// visit's own doctor while the visit is IN_CONSULTATION and an allergy review of
+// the visit exists (HIS11); an item moves only ORDERED -> CANCELLED, and never
+// once a receipt paid its charge.
+
+enum OpdOrderPriority {
+  ROUTINE
+  URGENT
+
+  @@map("opd_order_priority")
+}
+
+enum OpdOrderItemStatus {
+  ORDERED
+  CANCELLED
+
+  @@map("opd_order_item_status")
+}
+
+model ClinicalOrder {
+  id               String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  encounterId      String    @map("encounter_id") @db.Uuid
+  encounter        Encounter @relation(fields: [encounterId], references: [id])
+  patientId        String    @map("patient_id") @db.Uuid
+  patient          Patient   @relation(fields: [patientId], references: [id])
+  orderedByStaffId String    @map("ordered_by_staff_id") @db.Uuid // the visit's doctor
+  orderedBy        Staff     @relation(fields: [orderedByStaffId], references: [id])
+  orderedAt        DateTime  @default(now()) @map("ordered_at") @db.Timestamptz(6)
+  createdAt        DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById      String    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt        DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById      String?   @map("updated_by_id") @db.Uuid
+
+  items ClinicalOrderItem[]
+
+  @@index([encounterId, orderedAt])
+  @@index([patientId])
+  @@index([orderedByStaffId])
+  @@map("clinical_order")
+}
+
+model ClinicalOrderItem {
+  id           String             @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orderId      String             @map("order_id") @db.Uuid
+  order        ClinicalOrder      @relation(fields: [orderId], references: [id])
+  encounterId  String             @map("encounter_id") @db.Uuid
+  encounter    Encounter          @relation(fields: [encounterId], references: [id])
+  patientId    String             @map("patient_id") @db.Uuid
+  patient      Patient            @relation(fields: [patientId], references: [id])
+  serviceId    String             @map("service_id") @db.Uuid
+  service      BillableService    @relation(fields: [serviceId], references: [id])
+  priority     OpdOrderPriority
+  note         String?            @db.VarChar(500)
+  status       OpdOrderItemStatus @default(ORDERED)
+  orderedOn    DateTime           @default(dbgenerated("hospital_today()")) @map("ordered_on") @db.Date
+  cancelReason String?            @map("cancel_reason") @db.VarChar(200)
+  cancelledAt  DateTime?          @map("cancelled_at") @db.Timestamptz(6)
+  version      Int                @default(0)
+  createdAt    DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById  String             @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt    DateTime           @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById  String?            @map("updated_by_id") @db.Uuid
+
+  labSampleItems LabSampleItem[]
+  labResult      LabResult?
+  radBookings    RadBooking[]
+
+  // One uncancelled order of a service per visit per hospital date (O6; slice 19: an inpatient may need the same test on another day).
+  @@unique([encounterId, serviceId, orderedOn], map: "clinical_order_item_one_active", where: raw("status = 'ORDERED'"))
+  @@index([orderId])
+  @@index([encounterId])
+  @@index([patientId])
+  @@index([serviceId])
+  @@map("clinical_order_item")
+}
+
+// ---- E-prescriptions (Phase 1 slice 6, docs/decisions/0009-e-prescription.md)
+// A prescription is composed on the screen and saved once, signed, by the
+// visit's own doctor: its lines carry the checks the server ran (allergy, dose
+// range) and the reasons the doctor gave to override one. Insert only, except
+// SIGNED -> CANCELLED (a reason). Rules in SQL (migration pharmacy_prescriptions_rules):
+// guards in HIS15 (a prescription or line written other than the rules allow).
+
+enum OpdPrescriptionStatus {
+  SIGNED
+  CANCELLED
+
+  @@map("opd_prescription_status")
+}
+
+enum OpdFrequency {
+  OD
+  BD
+  TDS
+  QID
+  HS
+  SOS
+  STAT
+
+  @@map("opd_frequency")
+}
+
+enum OpdAllergyCheck {
+  NONE
+  MATCH
+
+  @@map("opd_allergy_check")
+}
+
+enum OpdDoseCheck {
+  IN_RANGE
+  OUT_OF_RANGE
+  NO_RULE
+
+  @@map("opd_dose_check")
+}
+
+model Prescription {
+  id            String                @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  encounterId   String                @map("encounter_id") @db.Uuid
+  encounter     Encounter             @relation(fields: [encounterId], references: [id])
+  patientId     String                @map("patient_id") @db.Uuid
+  patient       Patient               @relation(fields: [patientId], references: [id])
+  doctorStaffId String                @map("doctor_staff_id") @db.Uuid
+  doctor        Staff                 @relation(fields: [doctorStaffId], references: [id])
+  status        OpdPrescriptionStatus @default(SIGNED)
+  signedAt      DateTime              @default(now()) @map("signed_at") @db.Timestamptz(6)
+  cancelledAt   DateTime?             @map("cancelled_at") @db.Timestamptz(6)
+  cancelReason  String?               @map("cancel_reason") @db.VarChar(200)
+  doseRuleSetId String                @map("dose_rule_set_id") @db.Uuid
+  doseRuleSet   DoseRuleSet           @relation(fields: [doseRuleSetId], references: [id])
+  version       Int                   @default(0)
+  createdAt     DateTime              @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String                @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime              @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?               @map("updated_by_id") @db.Uuid
+
+  lines     PrescriptionLine[]
+  dispenses Dispense[]
+
+  @@index([encounterId, signedAt])
+  @@index([patientId])
+  @@index([doctorStaffId])
+  @@index([signedAt])
+  @@index([doseRuleSetId])
+  @@map("prescription")
+}
+
+model PrescriptionLine {
+  id                    String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  prescriptionId        String              @map("prescription_id") @db.Uuid
+  prescription          Prescription        @relation(fields: [prescriptionId], references: [id])
+  edMedication          EdMedicationGiven[]
+  encounterId           String              @map("encounter_id") @db.Uuid
+  encounter             Encounter           @relation(fields: [encounterId], references: [id])
+  patientId             String              @map("patient_id") @db.Uuid
+  patient               Patient             @relation(fields: [patientId], references: [id])
+  itemId                String              @map("item_id") @db.Uuid
+  item                  DrugItem            @relation(fields: [itemId], references: [id])
+  position              Int
+  dose                  Decimal             @db.Decimal(10, 3)
+  doseUnit              PharmacyDoseUnit    @map("dose_unit")
+  route                 PharmacyRoute
+  frequency             OpdFrequency
+  durationDays          Int                 @map("duration_days")
+  instructions          String?             @db.VarChar(200)
+  allergyCheck          OpdAllergyCheck     @map("allergy_check")
+  allergyOverrideReason String?             @map("allergy_override_reason") @db.VarChar(200)
+  doseCheck             OpdDoseCheck        @map("dose_check")
+  doseRuleId            String?             @map("dose_rule_id") @db.Uuid
+  doseRule              DoseRule?           @relation(fields: [doseRuleId], references: [id])
+  doseOverrideReason    String?             @map("dose_override_reason") @db.VarChar(200)
+  createdAt             DateTime            @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById           String              @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt             DateTime            @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById           String?             @map("updated_by_id") @db.Uuid
+
+  dispenseLines DispenseLine[]
+  bounces       DispenseBounce[]
+
+  @@unique([prescriptionId, position])
+  @@index([encounterId])
+  @@index([patientId])
+  @@index([itemId])
+  @@index([doseRuleId])
+  @@map("prescription_line")
+}
+
+// ---- Visit outcome and referrals (Phase 1 slice 7, docs/decisions/0010-visit-outcome.md)
+// One current outcome per visit, written by the visit's own doctor while the
+// visit is IN_CONSULTATION and frozen once it is COMPLETED. A referral is the
+// thing the front desk sees; an admission request lives in the inpatient
+// module. Rules in SQL (migration visit_outcome): guards in HIS16.
+
+enum OpdOutcomeKind {
+  NONE
+  FOLLOW_UP
+  REFERRAL
+  ADMISSION
+
+  @@map("opd_outcome_kind")
+}
+
+enum OpdReferralStatus {
+  OPEN
+  VISITED
+  CANCELLED
+
+  @@map("opd_referral_status")
+}
+
+model VisitOutcome {
+  id                 String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  encounterId        String            @unique @map("encounter_id") @db.Uuid
+  encounter          Encounter         @relation(fields: [encounterId], references: [id])
+  patientId          String            @map("patient_id") @db.Uuid
+  patient            Patient           @relation(fields: [patientId], references: [id])
+  kind               OpdOutcomeKind
+  followUpDate       DateTime?         @map("follow_up_date") @db.Date
+  referralId         String?           @unique @map("referral_id") @db.Uuid
+  referral           OpdReferral?      @relation(fields: [referralId], references: [id])
+  admissionRequestId String?           @unique @map("admission_request_id") @db.Uuid
+  admissionRequest   AdmissionRequest? @relation(fields: [admissionRequestId], references: [id])
+  note               String?           @db.VarChar(500)
+  decidedByStaffId   String            @map("decided_by_staff_id") @db.Uuid
+  decidedBy          Staff             @relation(fields: [decidedByStaffId], references: [id])
+  decidedAt          DateTime          @default(now()) @map("decided_at") @db.Timestamptz(6)
+  version            Int               @default(0)
+  createdAt          DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById        String            @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt          DateTime          @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById        String?           @map("updated_by_id") @db.Uuid
+
+  @@index([patientId])
+  @@index([kind, followUpDate])
+  @@map("visit_outcome")
+}
+
+model OpdReferral {
+  id                 String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  patientId          String            @map("patient_id") @db.Uuid
+  patient            Patient           @relation(fields: [patientId], references: [id])
+  fromEncounterId    String            @map("from_encounter_id") @db.Uuid
+  fromEncounter      Encounter         @relation("ReferralFrom", fields: [fromEncounterId], references: [id])
+  toDepartmentId     String            @map("to_department_id") @db.Uuid
+  toDepartment       Department        @relation(fields: [toDepartmentId], references: [id])
+  toDoctorStaffId    String?           @map("to_doctor_staff_id") @db.Uuid
+  toDoctor           Staff?            @relation("ReferralToDoctor", fields: [toDoctorStaffId], references: [id])
+  reason             String            @db.VarChar(500)
+  status             OpdReferralStatus @default(OPEN)
+  visitedEncounterId String?           @unique @map("visited_encounter_id") @db.Uuid
+  visitedEncounter   Encounter?        @relation("ReferralVisited", fields: [visitedEncounterId], references: [id])
+  cancelledAt        DateTime?         @map("cancelled_at") @db.Timestamptz(6)
+  version            Int               @default(0)
+  createdAt          DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById        String            @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt          DateTime          @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById        String?           @map("updated_by_id") @db.Uuid
+
+  outcome       VisitOutcome?
+  edDisposition EdDisposition?
+  visits        Encounter[]      @relation("EncounterReferral")
+  appointments  OpdAppointment[]
+
+  @@index([patientId])
+  @@index([fromEncounterId])
+  @@index([status, toDepartmentId])
+  @@index([toDoctorStaffId])
+  @@map("opd_referral")
+}
+
+// ---- Appointments (Phase 1 slice 18, Front office step 1; docs/decisions/0022-appointments.md)
+// Doctor sessions, unavailability and booked appointments. A session is never edited: it is ended
+// and replaced. An appointment moves BOOKED -> CHECKED_IN or CANCELLED once; a reschedule is a new
+// row. Rules in SQL (migration opd_appointments, guard triggers HIS26): the slot limit (partial
+// unique index on doctor, date, slot start, seat), one live appointment per patient per doctor per
+// date, no overlapping sessions (exclusion constraint, which Prisma does not model), no booking in
+// the past, frozen fields, no DELETE.
+
+enum OpdAppointmentStatus {
+  BOOKED
+  CHECKED_IN
+  CANCELLED
+
+  @@map("opd_appointment_status")
+}
+
+enum OpdAppointmentSource {
+  PHONE
+  COUNTER
+  FOLLOW_UP
+  REFERRAL
+
+  @@map("opd_appointment_source")
+}
+
+enum OpdAppointmentCancelKind {
+  PATIENT_ASKED
+  DOCTOR_UNAVAILABLE
+  BOOKED_IN_ERROR
+  RESCHEDULED
+
+  @@map("opd_appointment_cancel_kind")
+}
+
+enum OpdAppointmentReminderOutcome {
+  REACHED
+  NO_ANSWER
+  WRONG_NUMBER
+  WILL_NOT_COME
+
+  @@map("opd_appointment_reminder_outcome")
+}
+
+model OpdScheduleSession {
+  id            String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  doctorStaffId String     @map("doctor_staff_id") @db.Uuid
+  doctor        Staff      @relation("ScheduleDoctor", fields: [doctorStaffId], references: [id])
+  departmentId  String     @map("department_id") @db.Uuid
+  department    Department @relation(fields: [departmentId], references: [id])
+  weekday       Int        @db.SmallInt // 1 Monday .. 7 Sunday (ISO)
+  startTime     DateTime   @map("start_time") @db.Time(0) // hospital local
+  endTime       DateTime   @map("end_time") @db.Time(0)
+  slotMinutes   Int        @map("slot_minutes") @db.SmallInt
+  perSlot       Int        @map("per_slot") @db.SmallInt
+  validFrom     DateTime   @map("valid_from") @db.Date
+  validTo       DateTime?  @map("valid_to") @db.Date // null = open; set once, by ending the session
+  endedAt       DateTime?  @map("ended_at") @db.Timestamptz(6)
+  endedById     String?    @map("ended_by_id") @db.Uuid
+  version       Int        @default(0)
+  createdAt     DateTime   @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String     @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime   @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?    @map("updated_by_id") @db.Uuid
+
+  appointments OpdAppointment[]
+
+  @@index([doctorStaffId, weekday])
+  @@index([departmentId])
+  @@map("opd_schedule_session")
+}
+
+model OpdDoctorUnavailable {
+  id            String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  doctorStaffId String    @map("doctor_staff_id") @db.Uuid
+  doctor        Staff     @relation("UnavailableDoctor", fields: [doctorStaffId], references: [id])
+  date          DateTime  @db.Date
+  fromTime      DateTime? @map("from_time") @db.Time(0) // both null = the whole day
+  toTime        DateTime? @map("to_time") @db.Time(0)
+  reason        String    @db.VarChar(200)
+  withdrawnAt   DateTime? @map("withdrawn_at") @db.Timestamptz(6)
+  withdrawnById String?   @map("withdrawn_by_id") @db.Uuid
+  version       Int       @default(0)
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById   String    @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt     DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById   String?   @map("updated_by_id") @db.Uuid
+
+  @@index([doctorStaffId, date])
+  @@map("opd_doctor_unavailable")
+}
+
+model OpdAppointment {
+  id                String                         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  appointmentNo     String                         @unique @map("appointment_no") @db.Char(9) // 8 CSPRNG digits + Verhoeff
+  doctorStaffId     String                         @map("doctor_staff_id") @db.Uuid
+  doctor            Staff                          @relation("AppointmentDoctor", fields: [doctorStaffId], references: [id])
+  departmentId      String                         @map("department_id") @db.Uuid
+  department        Department                     @relation(fields: [departmentId], references: [id])
+  sessionId         String                         @map("session_id") @db.Uuid
+  session           OpdScheduleSession             @relation(fields: [sessionId], references: [id])
+  date              DateTime                       @db.Date
+  slotStart         DateTime                       @map("slot_start") @db.Time(0)
+  slotCapacity      Int                            @map("slot_capacity") @db.SmallInt
+  seat              Int                            @db.SmallInt
+  patientId         String?                        @map("patient_id") @db.Uuid
+  patient           Patient?                       @relation(fields: [patientId], references: [id])
+  contactName       String?                        @map("contact_name") @db.VarChar(80) // an unregistered caller only
+  contactPhone      String?                        @map("contact_phone") @db.VarChar(10)
+  source            OpdAppointmentSource
+  sourceEncounterId String?                        @map("source_encounter_id") @db.Uuid
+  sourceEncounter   Encounter?                     @relation("AppointmentSourceVisit", fields: [sourceEncounterId], references: [id])
+  referralId        String?                        @map("referral_id") @db.Uuid
+  referral          OpdReferral?                   @relation(fields: [referralId], references: [id])
+  status            OpdAppointmentStatus           @default(BOOKED)
+  encounterId       String?                        @unique @map("encounter_id") @db.Uuid
+  encounter         Encounter?                     @relation("AppointmentVisit", fields: [encounterId], references: [id])
+  cancelledAt       DateTime?                      @map("cancelled_at") @db.Timestamptz(6)
+  cancelledById     String?                        @map("cancelled_by_id") @db.Uuid
+  cancelKind        OpdAppointmentCancelKind?      @map("cancel_kind")
+  cancelReason      String?                        @map("cancel_reason") @db.VarChar(200)
+  rescheduledFromId String?                        @unique @map("rescheduled_from_id") @db.Uuid
+  rescheduledFrom   OpdAppointment?                @relation("AppointmentReschedule", fields: [rescheduledFromId], references: [id])
+  rescheduledTo     OpdAppointment?                @relation("AppointmentReschedule")
+  remindedAt        DateTime?                      @map("reminded_at") @db.Timestamptz(6)
+  remindedById      String?                        @map("reminded_by_id") @db.Uuid
+  reminderOutcome   OpdAppointmentReminderOutcome? @map("reminder_outcome")
+  version           Int                            @default(0)
+  createdAt         DateTime                       @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById       String                         @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt         DateTime                       @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById       String?                        @map("updated_by_id") @db.Uuid
+
+  @@unique([doctorStaffId, date, slotStart, seat], map: "opd_appointment_seat_unique", where: raw("status <> 'CANCELLED'"))
+  @@unique([patientId, doctorStaffId, date], map: "opd_appointment_one_per_doctor_day", where: raw("patient_id IS NOT NULL AND status <> 'CANCELLED'"))
+  @@index([doctorStaffId, date])
+  @@index([date, status])
+  @@index([patientId])
+  @@index([departmentId])
+  @@index([sessionId])
+  @@index([sourceEncounterId])
+  @@index([referralId])
+  @@index([contactPhone])
+  @@map("opd_appointment")
+}

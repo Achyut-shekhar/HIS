@@ -1,0 +1,87 @@
+// The quality module (Phase 2 slice 25, E9): the death, LAMA and referral reviews. A case is opened in the event's own transaction (an inpatient
+// LAMA, death or referral record; an emergency disposition LAMA, DEATH or REFERRED_OUT), never by a request. A case carries the medico-legal FLAG only.
+// Rules in SQL (migration quality_reviews): guards in HIS33.
+
+model CaseReview {
+  id                  String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  kind                String         @db.VarChar(8) // DEATH, LAMA or REFERRAL
+  status              String         @default("OPEN") @db.VarChar(6) // OPEN, CLOSED or VOID
+  version             Int            @default(0)
+  endRecordId         String?        @unique @map("end_record_id") @db.Uuid
+  endRecord           IpEndRecord?   @relation(fields: [endRecordId], references: [id], onDelete: Restrict)
+  edDispositionId     String?        @unique @map("ed_disposition_id") @db.Uuid
+  edDisposition       EdDisposition? @relation(fields: [edDispositionId], references: [id], onDelete: Restrict)
+  patientId           String         @map("patient_id") @db.Uuid
+  patient             Patient        @relation(fields: [patientId], references: [id])
+  departmentId        String         @map("department_id") @db.Uuid
+  department          Department     @relation(fields: [departmentId], references: [id])
+  eventAt             DateTime       @map("event_at") @db.Timestamptz(6)
+  dueDate             DateTime       @map("due_date") @db.Date // the guard computes it: 7 days (death, LAMA) or 14 days (referral) after the event's hospital date
+  medicoLegal         Boolean        @default(false) @map("medico_legal") // the flag only, never MLC details
+  broughtDead         Boolean?       @map("brought_dead") // an emergency death only
+  meetingDate         DateTime?      @map("meeting_date") @db.Date
+  attendees           String?        @db.VarChar(500)
+  findings            String?        @db.VarChar(4000)
+  deathClassification String?        @map("death_classification") @db.VarChar(26)
+  lamaMainReason      String?        @map("lama_main_reason") @db.VarChar(20)
+  lamaPreventable     Boolean?       @map("lama_preventable")
+  referralAppropriate Boolean?       @map("referral_appropriate")
+  referralGap         String?        @map("referral_gap") @db.VarChar(10)
+  closedAt            DateTime?      @map("closed_at") @db.Timestamptz(6)
+  closedByStaffId     String?        @map("closed_by_staff_id") @db.Uuid
+  closedBy            Staff?         @relation("CaseReviewClosedBy", fields: [closedByStaffId], references: [id], onDelete: Restrict)
+  closedLate          Boolean?       @map("closed_late")
+  voidedAt            DateTime?      @map("voided_at") @db.Timestamptz(6)
+  createdAt           DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById         String         @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt           DateTime       @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById         String?        @map("updated_by_id") @db.Uuid
+
+  actions CaseReviewAction[]
+  addenda CaseReviewAddendum[]
+
+  @@index([patientId])
+  @@index([departmentId])
+  @@index([status, dueDate])
+  @@map("case_review")
+}
+
+model CaseReviewAction {
+  id           String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  reviewId     String     @map("review_id") @db.Uuid
+  review       CaseReview @relation(fields: [reviewId], references: [id])
+  text         String     @db.VarChar(500)
+  ownerStaffId String     @map("owner_staff_id") @db.Uuid
+  owner        Staff      @relation("CaseReviewActionOwner", fields: [ownerStaffId], references: [id])
+  dueDate      DateTime   @map("due_date") @db.Date
+  status       String     @default("OPEN") @db.VarChar(4) // OPEN or DONE
+  doneAt       DateTime?  @map("done_at") @db.Timestamptz(6)
+  doneNote     String?    @map("done_note") @db.VarChar(500)
+  removedAt    DateTime?  @map("removed_at") @db.Timestamptz(6) // a draft save replaces the actions: the old ones are removed, never deleted
+  version      Int        @default(0)
+  createdAt    DateTime   @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById  String     @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt    DateTime   @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById  String?    @map("updated_by_id") @db.Uuid
+
+  @@index([reviewId])
+  @@index([ownerStaffId])
+  @@map("case_review_action")
+}
+
+model CaseReviewAddendum {
+  id             String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  reviewId       String     @map("review_id") @db.Uuid
+  review         CaseReview @relation(fields: [reviewId], references: [id])
+  text           String     @db.VarChar(2000)
+  addedByStaffId String     @map("added_by_staff_id") @db.Uuid
+  addedBy        Staff      @relation("CaseReviewAddendumBy", fields: [addedByStaffId], references: [id])
+  addedAt        DateTime   @default(now()) @map("added_at") @db.Timestamptz(6)
+  createdAt      DateTime   @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById    String     @default(dbgenerated("his_current_user_id()")) @map("created_by_id") @db.Uuid
+  updatedAt      DateTime   @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedById    String?    @map("updated_by_id") @db.Uuid
+
+  @@index([reviewId])
+  @@map("case_review_addendum")
+}
