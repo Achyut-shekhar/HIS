@@ -2,12 +2,21 @@
 // The login screen, typed into with user-event. Regression guard: onChange
 // once read e.currentTarget inside a setState updater, so the first key
 // typed crashed with "Cannot read properties of null (reading 'value')".
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { screen, waitFor } from "@testing-library/react";
 import { authKeys } from "./auth.keys.js";
+import { retryWhileWaking, WAKE_RETRIES } from "./demo-logins.queries.js";
 import { json, me, mockApi, renderApp } from "../../../test/render.jsx";
 
 const LOGGED_OUT = { status: 401, body: { code: "auth_required", title: "Login required" } };
+const DEMO = {
+  password: "demo pass phrase",
+  logins: [{ username: "rohit.bisht", name: "Rohit Bisht", roles: ["Cashier"] }],
+};
+// What a gateway answers while the API server behind it is still starting: an HTML page, not problem+json.
+const ASLEEP = () => new Response("<html>Service Unavailable</html>", { status: 503, headers: { "content-type": "text/html" } });
+
+afterEach(() => vi.unstubAllEnvs());
 
 describe("LoginPage", () => {
   it("takes typed credentials and logs in through the login mutation", async () => {
@@ -106,6 +115,61 @@ describe("LoginPage", () => {
     await user.clear(screen.getByLabelText("Find a login"));
     await user.type(screen.getByLabelText("Find a login"), "nobody");
     expect(screen.getByText("No demo login matches.")).toBeTruthy();
+  });
+
+  it("on a demo copy build says the free server is waking up until the list loads, and asks again while it wakes", async () => {
+    vi.stubEnv("VITE_DEMO_COPY", "true");
+    let awake = false;
+    const api = mockApi({ "GET /auth/me": LOGGED_OUT, "GET /demo-logins": () => (awake ? json(200, DEMO) : ASLEEP()) });
+    renderApp({ path: "/login" });
+
+    expect(await screen.findByText(/free server that sleeps when nobody has used it/)).toBeTruthy();
+    expect(await screen.findByText("Still waking the server up…")).toBeTruthy(); // the first answer was the gateway's 503
+    expect(screen.getByLabelText("Username")).toBeTruthy(); // the form is there all along
+    awake = true;
+    expect(await screen.findByText("demo pass phrase", {}, { timeout: 8000 })).toBeTruthy(); // the next try, about 3 s later
+    expect(screen.queryByText(/free server that sleeps/)).toBeNull();
+    expect(api.to("GET", "/demo-logins").length).toBeGreaterThan(1);
+  });
+
+  it("on a demo copy build offers Try again when the list could not be loaded", async () => {
+    vi.stubEnv("VITE_DEMO_COPY", "true");
+    let fixed = false;
+    mockApi({
+      "GET /auth/me": LOGGED_OUT,
+      "GET /demo-logins": () => (fixed ? json(200, DEMO) : json(500, { code: "internal", title: "Something went wrong" })), // not retried by itself
+    });
+    const { user } = renderApp({ path: "/login" });
+
+    expect(await screen.findByText(/The demo logins could not be loaded/)).toBeTruthy();
+    fixed = true;
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("demo pass phrase")).toBeTruthy();
+  });
+
+  it("on a hospital's build shows nothing while the demo logins are asked for", async () => {
+    let answer;
+    const api = mockApi({
+      "GET /auth/me": LOGGED_OUT,
+      "GET /demo-logins": () => new Promise((resolve) => (answer = resolve)),
+    });
+    renderApp({ path: "/login" });
+    await screen.findByLabelText("Username");
+    await waitFor(() => expect(api.to("GET", "/demo-logins").length).toBeGreaterThan(0));
+    expect(screen.queryByText("Demo logins")).toBeNull();
+    expect(screen.queryByText(/free server/)).toBeNull();
+    answer(json(404, { code: "not_found", title: "Not found" }));
+  });
+
+  it("asks again only for what waking fixes, only on a demo copy build, and not forever", () => {
+    for (const code of ["network_error", "service_unavailable", "try_again"]) {
+      expect(retryWhileWaking(0, { code }, true)).toBe(true);
+      expect(retryWhileWaking(WAKE_RETRIES - 1, { code }, true)).toBe(true);
+      expect(retryWhileWaking(WAKE_RETRIES, { code }, true)).toBe(false);
+      expect(retryWhileWaking(0, { code }, false)).toBe(false);
+    }
+    for (const code of ["internal", "forbidden", "not_found", undefined]) expect(retryWhileWaking(0, { code }, true)).toBe(false);
+    expect(retryWhileWaking(0, undefined, true)).toBe(false);
   });
 
   it("checks the form before sending anything", async () => {

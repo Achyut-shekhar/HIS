@@ -27,6 +27,7 @@ The user asked for every demo credential on the login screen, so that people sho
 
    A restart therefore costs one query, and a failure is logged without stopping the API. It does not run the migrations: they need the owner login, which the API never holds. Without `MIGRATION_DATABASE_URL`, the seed skips the cases whose past only the owner can write, and says which.
 9. **A demo server runs with `NODE_ENV=development` and `LOG_LEVEL=info`.** The guard refuses `NODE_ENV=production` and stays unchanged. In this codebase `NODE_ENV` only picks the default log level, so nothing else changes.
+10. **The free server is asleep at first (added 2027-01-01).** Render's free plan stops the API after about 15 idle minutes. A request then waits while it starts: 31.7 s when measured, longer than the client's 30-second timeout (`api.js`). The panel asked once (`retry: false`), so a visitor who came while it slept saw no list at all. A build for a demo copy now sets `VITE_DEMO_COPY=true` (in `vercel.json`'s build command). There the query asks again after a failure that waking fixes (`network_error`, `service_unavailable` for a gateway's 502 to 504, `try_again`): 3 seconds apart, at most 6 more times (`retryWhileWaking`), so about four minutes at worst. Until the list arrives the panel shows a loader: "Loading the demo logins…", then "Still waking the server up…", with the reason and "Log in once the list appears". If every try fails, or the API answers an error that waking does not fix, it says the list could not be loaded and offers **Try again**. A build without the flag behaves as before: nothing is drawn until there is a list, and a failure is not retried. The flag is not a secret and not a gate.
 
 ## Loading the Neon copy (2026-12-31)
 
@@ -39,6 +40,7 @@ The demo seed makes thousands of queries through the real services, and each rou
 
 ## Departures
 
+- **The frontend now reads one build variable** (decision 10), where decision 2 said it reads none. `VITE_DEMO_COPY` carries no secret and changes only the panel's words and retries; the password still comes from the API.
 - **The password is public on a demo copy.** The demo script and the README say to keep `DEMO_PASSWORD` out of documents and files. On a hosted demo copy it is shown to anyone who opens the site, and it sits in the API host's settings and in `backend/.env.production` (git-ignored). The rule still holds for any copy that is not meant to be public.
 
 ## Costs

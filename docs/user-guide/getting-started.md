@@ -26,6 +26,8 @@ The Home screen opens with "Welcome," and your name, and a list of "Your tasks".
 
 **On a demonstration copy only:** under the box there is a list titled "Demo logins", marked **Demonstration copy**. It shows the one password every demo login uses, and a table of logins with each one's role. Type in **Find a login** to search by name, username or role. Select **Use** next to a login to fill in the username and password, then select **Log in**. The IT administrator and president logins are not listed, because they need two-step login on a phone. The hospital's own system never shows this list.
 
+The demonstration copy runs on a free server that goes to sleep when nobody has used it for a while. If you open it then, the list shows **Loading the demo logins…** and then **Still waking the server up…** for a minute or two. Wait until the list appears before you select **Log in**. If it says **The demo logins could not be loaded**, select **Try again**.
+
 <!-- screenshot: the login screen with Username, Password and Log in -->
 
 ## Your first login: setting your own password

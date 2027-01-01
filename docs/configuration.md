@@ -6,7 +6,7 @@ Every backend setting is an environment variable. In development they live in `b
 
 **One encryption key, which must never be lost.** `TOTP_ENC_KEY` encrypts each user's two-step login secret in the database. Unlike the token secrets, it protects stored data, so it cannot simply be replaced: see [TOTP_ENC_KEY: back it up, never change it](#totp_enc_key-back-it-up-never-change-it).
 
-In production, secrets will come from a secret store, not a file (planned). That waits on the hosting decision listed in [phase-0-status.md](phase-0-status.md). The web app (frontend) reads no environment variables.
+In production, secrets will come from a secret store, not a file (planned). That waits on the hosting decision listed in [phase-0-status.md](phase-0-status.md). The web app (frontend) reads one build variable, `VITE_DEMO_COPY`, and no secret. Set to `true` (only `vercel.json`'s build command does), it marks a build for a public demo copy: while the demo logins load, the login screen says the free API server may be waking up, and asks again while it wakes ([decision 0043](decisions/0043-demo-logins-on-login-screen.md), 10). It opens nothing: the API alone decides whether there are demo logins. A hospital's build leaves it unset.
 
 ## Where the values come from
 

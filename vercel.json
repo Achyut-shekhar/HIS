@@ -1,6 +1,6 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "buildCommand": "npm run build -w frontend",
+  "buildCommand": "VITE_DEMO_COPY=true npm run build -w frontend",
   "outputDirectory": "frontend/dist",
   "rewrites": [
     {
